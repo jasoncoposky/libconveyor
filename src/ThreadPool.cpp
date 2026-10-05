@@ -7,8 +7,8 @@ namespace libconveyor {
 
 // Use a true persistent singleton to avoid destruction races in citor
 std::shared_ptr<ThreadPool> ThreadPool::get_shared_instance() {
-    static std::shared_ptr<ThreadPool> instance = std::make_shared<ThreadPool>();
-    return instance;
+    static auto* instance = new std::shared_ptr<ThreadPool>(std::make_shared<ThreadPool>());
+    return *instance;
 }
 
 struct ThreadPool::Impl {
