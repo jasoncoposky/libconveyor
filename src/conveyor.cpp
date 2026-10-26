@@ -27,6 +27,55 @@
 
 namespace libconveyor {
 
+class GlobalBufferCache {
+public:
+    static GlobalBufferCache& instance() {
+        static GlobalBufferCache* inst = new GlobalBufferCache();
+        return *inst;
+    }
+
+    void* acquire(size_t size, size_t alignment) {
+        if (size >= 65536) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = bins_.find(size);
+            if (it != bins_.end() && !it->second.empty()) {
+                void* ptr = it->second.back();
+                it->second.pop_back();
+                cached_bytes_ -= size;
+                return ptr;
+            }
+        }
+        void* raw_ptr = nullptr;
+        if (posix_memalign(&raw_ptr, alignment, size) == 0 && raw_ptr != nullptr) {
+            char* p = static_cast<char*>(raw_ptr);
+            for (size_t off = 0; off < size; off += 4096) {
+                p[off] = 0;
+            }
+            return raw_ptr;
+        }
+        return nullptr;
+    }
+
+    void release(void* ptr, size_t size) {
+        if (!ptr) return;
+        if (size >= 65536) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (cached_bytes_ + size <= kMaxCachedBytes) {
+                bins_[size].push_back(ptr);
+                cached_bytes_ += size;
+                return;
+            }
+        }
+        std::free(ptr);
+    }
+
+private:
+    static constexpr size_t kMaxCachedBytes = 1024ULL * 1024 * 1024;
+    std::mutex mutex_;
+    std::unordered_map<size_t, std::vector<void*>> bins_;
+    size_t cached_bytes_ = 0;
+};
+
 struct Segment {
     // Cache Line 0: Read-mostly metadata
     void* data = nullptr;
@@ -58,7 +107,11 @@ struct Segment {
 
     ~Segment() {
         if (data && owns_memory) {
-            std::free(data);
+            if (from_pool) {
+                GlobalBufferCache::instance().release(data, capacity);
+            } else {
+                std::free(data);
+            }
         }
     }
 
@@ -198,10 +251,10 @@ struct ConveyorImpl {
             }
         }
 
-        void* raw_ptr = nullptr;
         size_t align_sz = (write_chunk_size >= 4096) ? 4096 : sizeof(void*);
         if (align_sz < sizeof(void*)) align_sz = sizeof(void*);
-        if (posix_memalign(&raw_ptr, align_sz, write_chunk_size) == 0 && raw_ptr != nullptr) {
+        void* raw_ptr = GlobalBufferCache::instance().acquire(write_chunk_size, align_sz);
+        if (raw_ptr != nullptr) {
             free_segments.enqueue(std::make_shared<Segment>(raw_ptr, write_chunk_size, true, true));
             return true;
         }
@@ -255,10 +308,13 @@ struct ConveyorImpl {
     }
 
     void triggerWriteTask(bool allow_active = false) {
-        if (!allow_active && pending_write_requests.load(std::memory_order_acquire) == 0) return;
+        int pending = pending_write_requests.load(std::memory_order_acquire);
+        if (!allow_active && pending == 0) return;
         if (write_worker_stop_flag.load(std::memory_order_acquire)) return;
+        int limit = (write_chunk_size >= 1024 * 1024 && !(flags & O_APPEND)) ? 4 : 1;
+        int max_tasks = allow_active ? std::max(1, std::min(pending, limit)) : std::min(pending, limit);
         int cur_tasks = active_write_tasks.load(std::memory_order_relaxed);
-        while (cur_tasks < 1) {
+        while (cur_tasks < max_tasks) {
             if (active_write_tasks.compare_exchange_weak(
                     cur_tasks, cur_tasks + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
                 thread_pool->submit_detached([this]() {
@@ -273,7 +329,8 @@ struct ConveyorImpl {
         while (true) {
             WriteRequest req;
             if (!write_queue.try_dequeue(req)) {
-                if (write_worker_stop_flag.load(std::memory_order_acquire)) {
+                if (write_worker_stop_flag.load(std::memory_order_acquire) ||
+                    active_write_tasks.load(std::memory_order_relaxed) > 1) {
                     break;
                 }
                 Segment* cur_fast = fast_active_seg.load(std::memory_order_acquire);
@@ -281,8 +338,8 @@ struct ConveyorImpl {
                     size_t last_cursor = cur_fast->reserved_cursor.load(std::memory_order_relaxed);
                     bool interrupted = false;
                     int idle_ticks = 0;
-                    while (idle_ticks < 20) {
-                        std::this_thread::sleep_for(std::chrono::microseconds(100));
+                    while (idle_ticks < 50) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(200));
                         if (write_worker_stop_flag.load(std::memory_order_acquire) ||
                             pending_write_requests.load(std::memory_order_acquire) > 0) {
                             interrupted = true;
@@ -491,7 +548,7 @@ conveyor_t* conveyor_create(const conveyor_config_t* cfg) {
 
     size_t default_w_chunk = 32 * 1024 * 1024;
     if (init_w > 0 && init_w < default_w_chunk) {
-        default_w_chunk = init_w;
+        default_w_chunk = (init_w >= 65536) ? (init_w / 4) : init_w;
     }
     size_t w_chunk = (cfg->write_chunk_size > 0) ? cfg->write_chunk_size : default_w_chunk;
     if (max_w > 0 && w_chunk > max_w) {
