@@ -16,7 +16,14 @@ struct RingBuffer {
     size_t size = 0;
 
     explicit RingBuffer(size_t cap)
-        : buffer(new char[cap > 0 ? cap : 1]), capacity(cap > 0 ? cap : 1) {}
+        : buffer(new char[cap > 0 ? cap : 1]), capacity(cap > 0 ? cap : 1) {
+        if (capacity >= 4096) {
+            char* p = buffer.get();
+            for (size_t off = 0; off < capacity; off += 4096) {
+                p[off] = 0;
+            }
+        }
+    }
 
     // Unrolls the circular buffer into a new larger linear buffer.
     // Thread-Safety: Must be called under lock.

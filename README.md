@@ -26,13 +26,12 @@
 
 | Metric | Raw POSIX (Blocking) | **libconveyor** (Async) | Speedup |
 | :--- | :--- | :--- | :--- |
-| **Write Latency (Avg, 4 KB blocks @ 2 ms)** | 2,110 μs | **2.40 μs** | **~880x** |
-| **Write Handoff Throughput (10 MB / 4 KB @ 2 ms)** | 1.85 MB/s | **1,490.24 MB/s** | **805.0x** |
-| **Read Latency (Avg, 4 KB blocks @ 2 ms)** | 2,112 μs | **8.17 μs** | **~258x** |
-| **Read Throughput (Prefetching, 10 MB / 4 KB @ 2 ms)** | 1.85 MB/s | **472.77 MB/s** | **255.7x** |
-| **Mixed Workload (Concurrent Write + Read @ 100 μs)** | - | **887.12–913.14 MB/s** (`10.95–11.27 ms`) | - |
-| **Parallel 1 GB Write + Disk Flush (1–8 Threads @ 1 ms)** | - | **538.09–568.77 MB/s** (`1.80–1.90 s`) | - |
-| **Parallel 1 GB Write + Disk Flush (16 Threads @ 1 ms)** | - | **369.79 MB/s** (`2.77 s`) | - |
+| **Write Latency (Avg, 4 KB blocks @ 2 ms)** | 2,123 μs | **0.74 μs** | **~2,868x** |
+| **Write Handoff Throughput (10 MB / 4 KB @ 2 ms)** | 1.84 MB/s | **4,965.46 MB/s** | **2,698.6x** |
+| **Read Latency (Avg, 4 KB blocks @ 2 ms)** | 2,123 μs | **3.74 μs** | **~567x** |
+| **Read Throughput (Prefetching, 10 MB / 4 KB @ 2 ms)** | 1.84 MB/s | **1,030.40 MB/s** | **559.9x** |
+| **Mixed Workload (Concurrent Write + Read @ 100 μs)** | - | **3,504.79 MB/s** (`2.85 ms`) | - |
+| **Parallel 1 GB Write + Disk Flush (1–16 Threads @ 1 ms)** | - | **653.94–898.82 MB/s** (`1.14–1.57 s`) | - |
 
 *Simulated 1–2 ms backend latency (`conveyor_benchmark`, `conveyor_read_benchmark`, `conveyor_mixed_benchmark`, `conveyor_multi_benchmark`). Single-stream write throughput reflects application-to-conveyor enqueue speed; parallel 1 GB benchmark includes full end-to-end `conveyor_flush` to disk.*
 

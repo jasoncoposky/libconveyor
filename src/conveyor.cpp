@@ -580,6 +580,9 @@ conveyor_t* conveyor_create(const conveyor_config_t* cfg) {
     size_t max_w = (cfg->max_write_size >= init_w) ? cfg->max_write_size : init_w;
     size_t init_r = cfg->initial_read_size;
     size_t max_r = (cfg->max_read_size >= init_r) ? cfg->max_read_size : init_r;
+    if (init_r >= 1024 * 1024 && max_r > init_r) {
+        init_r = std::min<size_t>(max_r, 16 * 1024 * 1024);
+    }
 
     size_t default_w_chunk = 32 * 1024 * 1024;
     if (init_w > 0 && init_w < default_w_chunk) {
@@ -764,10 +767,9 @@ ssize_t conveyor_write(conveyor_t* conv, const void* buf, size_t count) {
 
         // 4. Commit bytes and release writer reference; enqueue if last reference after seal
         raw_seg->committed_bytes.fetch_add(reservation, std::memory_order_release);
-        if (offset_in_seg + reservation == raw_seg->capacity &&
-            impl->fast_active_seg.load(std::memory_order_relaxed) == nullptr) {
-            std::unique_lock<std::mutex> lock(impl->rotation_mutex, std::try_to_lock);
-            if (lock.owns_lock() && impl->active_segment.get() == raw_seg) {
+        if (offset_in_seg + reservation == raw_seg->capacity) {
+            std::lock_guard<std::mutex> lock(impl->rotation_mutex);
+            if (impl->active_segment.get() == raw_seg) {
                 impl->seal_active_segment_locked();
             }
         }
@@ -821,7 +823,8 @@ ssize_t conveyor_read(conveyor_t* conv, void* buf, size_t count) {
 
         if (impl->max_read_capacity > impl->read_buffer.capacity && !impl->pread_in_flight) {
             if (count > impl->read_buffer.capacity ||
-                (impl->sequential_read_hits >= 2 && impl->read_buffer.available_data() < count)) {
+                (impl->sequential_read_hits >= 2 && impl->read_buffer.available_data() < count &&
+                 impl->read_buffer.capacity < 65536)) {
                 size_t target_cap = std::min(impl->max_read_capacity,
                                              std::max(impl->read_buffer.capacity * 2, count * 2));
                 impl->read_buffer.resize(target_cap);
