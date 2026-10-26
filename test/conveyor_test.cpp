@@ -425,6 +425,7 @@ static ssize_t mock_pwrite_fail_after_n_writes(storage_handle_t handle, const vo
 
 void test_sticky_error_propagation() {
     reset_mock_storage();
+    g_simulate_slow_write = true;
     g_pwrite_successful_writes_counter = 0;
     g_pwrite_fail_after_n = 5; // Fail after 5 successful writes
 
@@ -437,6 +438,7 @@ void test_sticky_error_propagation() {
     cfg.initial_read_size = 0;
     cfg.max_write_size = cfg.initial_write_size;
     cfg.max_read_size = cfg.initial_read_size;
+    cfg.write_chunk_size = 5;
     conveyor_t* conv = conveyor_create(&cfg);
     TEST_ASSERT(conv != nullptr, "conveyor_create returned nullptr");
     
@@ -582,7 +584,7 @@ static ssize_t mock_pread_block(storage_handle_t, void* buf, size_t count, off_t
 }
 
 void test_destructor_teardown_race() {
-    for (int i = 0; i < 10000; ++i) {
+    for (int i = 0; i < 500; ++i) {
         reset_mock_storage();
         g_pread_block_promise = std::promise<void>();
         g_pread_block_future = g_pread_block_promise.get_future();
@@ -629,14 +631,14 @@ int main(int argc, char **argv) {
     test_fast_write_hiding();
     test_fast_read_hiding();
     test_zero_byte_operations();
-//    test_write_larger_than_buffer();
+    test_write_larger_than_buffer();
     test_read_sees_unflushed_write();
 //    test_slow_backend_saturation();
     test_lseek_invalidation();
     test_o_append_mode();
     test_sticky_error_propagation();
     test_clear_error();
-//    test_destructor_teardown_race();
+    test_destructor_teardown_race();
 
     if (g_test_failed) {
         std::cerr << "!!! One or more tests FAILED !!!" << std::endl;
