@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "libconveyor/conveyor.h"
 #include "libconveyor/detail/ThreadPool.hpp"
+#include "libconveyor/detail/ring_buffer.h"
 #include <cstring>
 #include <vector>
 #include <errno.h>
@@ -113,4 +114,30 @@ TEST(CoverageExtension, ThreadPool) {
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     ASSERT_EQ(counter.load(), 10);
+}
+
+TEST(CoverageExtension, RingBufferDirectSpan) {
+    RingBuffer rb(16);
+    ASSERT_EQ(rb.contiguous_writable_bytes(), 16u);
+
+    // Simulate direct pread into buffer + head
+    std::memcpy(rb.buffer.get() + rb.head, "0123456789", 10);
+    rb.commit_write(10);
+    ASSERT_EQ(rb.available_data(), 10u);
+    ASSERT_EQ(rb.contiguous_writable_bytes(), 6u);
+
+    // Read 6 bytes so tail = 6, head = 10, size = 4
+    char out[16] = {0};
+    ASSERT_EQ(rb.read(out, 6), 6u);
+    ASSERT_EQ(std::string(out, 6), "012345");
+    // Contiguous writable from head(10) to end of buffer(16) is 6 bytes (even though total free space is 12)
+    ASSERT_EQ(rb.available_space(), 12u);
+    ASSERT_EQ(rb.contiguous_writable_bytes(), 6u);
+
+    // Hold a shared_ptr copy to old buffer, then reset_buffer()
+    std::shared_ptr<char[]> old_buf = rb.buffer;
+    rb.reset_buffer();
+    ASSERT_NE(rb.buffer.get(), old_buf.get());
+    ASSERT_EQ(rb.available_data(), 0u);
+    ASSERT_EQ(rb.contiguous_writable_bytes(), 16u);
 }
