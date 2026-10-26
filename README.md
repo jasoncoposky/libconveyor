@@ -22,17 +22,18 @@
 
 ## Performance & Scalability (Verified Production Build)
 
-`libconveyor` is designed for extreme throughput on high-latency links. The metrics below represent a production build running with a simulated backend latency.
+`libconveyor` is designed for extreme throughput on high-latency links. The metrics below represent a Release build (`-O3`) running against the benchmark suite with simulated backend latency (1–2 ms).
 
 | Metric | Raw POSIX (Blocking) | **libconveyor** (Async) | Speedup |
 | :--- | :--- | :--- | :--- |
-| **Write Latency (Avg)** | 2,170 μs | **2.4 μs** | **~900x** |
-| **Handoff Throughput (Burst)** | 1.8 MB/s | **1,470+ MB/s** | **~815x** |
-| **Parallel Handoff (16 Threads)** | - | **13,457 MB/s** | **13.4 GB/s** |
-| **Read Latency (Avg)** | 2,156 μs | **65 μs** | **~33x** |
-| **Read Throughput** | 1.8 MB/s | **63 MB/s** | **~35x** |
+| **Write Latency (Avg, 4 KB blocks @ 2 ms)** | 2,111 μs | **3.46 μs** | **~610x** |
+| **Write Handoff Throughput (10 MB / 4 KB @ 2 ms)** | 1.85 MB/s | **1,061.25 MB/s** | **574.8x** |
+| **Read Latency (Avg, 4 KB blocks @ 2 ms)** | 2,146 μs | **10.53–16.49 μs** | **130x–204x** |
+| **Read Throughput (Prefetching, 10 MB / 4 KB @ 2 ms)** | 1.82 MB/s | **233.37–363.04 MB/s** | **125.3x–199.4x** |
+| **Mixed Workload (Concurrent Write + Read @ 100 μs)** | - | **913.14 MB/s** (`10.95 ms`) | - |
+| **Parallel 1 GB Write + Disk Flush (16 Threads @ 1 ms)** | - | **293.28 MB/s** (`3.49 s`) | - |
 
-*Simulated 1-2ms backend latency. Benchmarks run on standard hardware with 16+ concurrent agents. Handoff throughput reflects the speed of the "Implementation Firewall" (application-to-conveyor move) before background flushing.*
+*Simulated 1–2 ms backend latency (`conveyor_benchmark`, `conveyor_read_benchmark`, `conveyor_mixed_benchmark`, `conveyor_multi_benchmark`). Single-stream write throughput reflects application-to-conveyor enqueue speed; parallel 1 GB benchmark includes full end-to-end `conveyor_flush` to disk.*
 
 ### Extreme Scalability (2,000 Simultaneous Streams)
 | Foundation | Total Time | Throughput | Result |
