@@ -41,8 +41,8 @@ struct Segment {
 
     // Cache Line 2: Completion tracking & lifecycle flags
     alignas(64) std::atomic<size_t> committed_bytes{0};
+    std::atomic<uint32_t> active_writers{1};
     std::atomic<bool> is_sealed{false};
-    std::atomic<bool> is_enqueued{false};
 
     Segment(void* d, size_t cap, bool owns = true, bool pooled = true)
         : data(d),
@@ -53,8 +53,8 @@ struct Segment {
           reserved_cursor(0),
           sealed_size(0),
           committed_bytes(0),
-          is_sealed(false),
-          is_enqueued(false) {}
+          active_writers(1),
+          is_sealed(false) {}
 
     ~Segment() {
         if (data && owns_memory) {
@@ -67,8 +67,8 @@ struct Segment {
         reserved_cursor.store(0, std::memory_order_relaxed);
         sealed_size.store(0, std::memory_order_relaxed);
         committed_bytes.store(0, std::memory_order_relaxed);
-        is_sealed.store(false, std::memory_order_relaxed);
-        is_enqueued.store(false, std::memory_order_release);
+        active_writers.store(1, std::memory_order_relaxed);
+        is_sealed.store(false, std::memory_order_release);
     }
 };
 
@@ -104,6 +104,7 @@ struct ConveyorImpl {
     std::atomic<bool> write_worker_stop_flag{false};
     std::atomic<int> active_write_tasks{0};
     std::atomic<int> pending_write_requests{0};
+    std::atomic<int> unqueued_sealed_segments{0};
 
     std::atomic<off_t> current_file_offset{0};
     std::atomic<off_t> logical_append_pos{0};
@@ -201,11 +202,6 @@ struct ConveyorImpl {
         size_t align_sz = (write_chunk_size >= 4096) ? 4096 : sizeof(void*);
         if (align_sz < sizeof(void*)) align_sz = sizeof(void*);
         if (posix_memalign(&raw_ptr, align_sz, write_chunk_size) == 0 && raw_ptr != nullptr) {
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
-            if (write_chunk_size >= 2 * 1024 * 1024) {
-                madvise(raw_ptr, write_chunk_size, MADV_HUGEPAGE);
-            }
-#endif
             free_segments.enqueue(std::make_shared<Segment>(raw_ptr, write_chunk_size, true, true));
             return true;
         }
@@ -216,6 +212,7 @@ struct ConveyorImpl {
     void enqueue_sealed_segment(const SegmentPtr& seg) {
         pending_write_requests.fetch_add(1, std::memory_order_acq_rel);
         write_queue.enqueue({seg});
+        unqueued_sealed_segments.fetch_sub(1, std::memory_order_acq_rel);
         triggerWriteTask();
     }
 
@@ -224,9 +221,9 @@ struct ConveyorImpl {
         SegmentPtr seg = active_segment;
         if (!seg) return;
 
-        fast_active_seg.store(nullptr, std::memory_order_release);
+        fast_active_seg.store(nullptr, std::memory_order_seq_cst);
         // Wait for any thread currently inside the lock-free reservation window
-        while (active_fast_writers.load(std::memory_order_acquire) > 0) {
+        while (active_fast_writers.load(std::memory_order_seq_cst) > 0) {
             std::this_thread::yield();
         }
 
@@ -248,13 +245,12 @@ struct ConveyorImpl {
             return;
         }
 
+        unqueued_sealed_segments.fetch_add(1, std::memory_order_acq_rel);
         seg->sealed_size.store(actual_reserved, std::memory_order_relaxed);
         seg->is_sealed.store(true, std::memory_order_release);
 
-        if (seg->committed_bytes.load(std::memory_order_acquire) >= actual_reserved) {
-            if (!seg->is_enqueued.exchange(true, std::memory_order_acq_rel)) {
-                enqueue_sealed_segment(seg);
-            }
+        if (seg->active_writers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            enqueue_sealed_segment(seg);
         }
     }
 
@@ -592,20 +588,33 @@ ssize_t conveyor_write(conveyor_t* conv, const void* buf, size_t count) {
         size_t reservation = 0;
 
         // 1. Lock-free fast path reservation
-        impl->active_fast_writers.fetch_add(1, std::memory_order_acquire);
-        raw_seg = impl->fast_active_seg.load(std::memory_order_acquire);
+        impl->active_fast_writers.fetch_add(1, std::memory_order_seq_cst);
+        raw_seg = impl->fast_active_seg.load(std::memory_order_seq_cst);
         if (raw_seg && !raw_seg->is_sealed.load(std::memory_order_relaxed)) {
             size_t cur = raw_seg->reserved_cursor.load(std::memory_order_relaxed);
             while (cur < raw_seg->capacity) {
                 reservation = std::min(remaining, raw_seg->capacity - cur);
                 if (raw_seg->reserved_cursor.compare_exchange_weak(
                         cur, cur + reservation, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    raw_seg->active_writers.fetch_add(1, std::memory_order_relaxed);
                     offset_in_seg = cur;
+                    off_t new_off = impl->current_file_offset.fetch_add(
+                                        static_cast<off_t>(reservation), std::memory_order_relaxed) +
+                                    static_cast<off_t>(reservation);
+                    if (impl->flags & O_APPEND) {
+                        new_off = impl->logical_append_pos.fetch_add(
+                                      static_cast<off_t>(reservation), std::memory_order_relaxed) +
+                                  static_cast<off_t>(reservation);
+                    }
+                    off_t prev_max = impl->max_written_offset.load(std::memory_order_relaxed);
+                    while (new_off > prev_max &&
+                           !impl->max_written_offset.compare_exchange_weak(
+                               prev_max, new_off, std::memory_order_relaxed)) {
+                    }
                     if (offset_in_seg + reservation == raw_seg->capacity) {
-                        raw_seg->sealed_size.store(raw_seg->capacity, std::memory_order_relaxed);
-                        raw_seg->is_sealed.store(true, std::memory_order_release);
+                        Segment* expected_seg = raw_seg;
                         impl->fast_active_seg.compare_exchange_strong(
-                            raw_seg, nullptr, std::memory_order_release, std::memory_order_relaxed);
+                            expected_seg, nullptr, std::memory_order_release, std::memory_order_relaxed);
                     }
                     break;
                 }
@@ -664,7 +673,7 @@ ssize_t conveyor_write(conveyor_t* conv, const void* buf, size_t count) {
             next_seg->reset(start_off);
             impl->pending_segments.push_back(next_seg);
             impl->active_segment = next_seg;
-            impl->fast_active_seg.store(next_seg.get(), std::memory_order_release);
+            impl->fast_active_seg.store(next_seg.get(), std::memory_order_seq_cst);
             continue;
         }
 
@@ -672,40 +681,28 @@ ssize_t conveyor_write(conveyor_t* conv, const void* buf, size_t count) {
         std::memcpy(static_cast<char*>(raw_seg->data) + offset_in_seg, in_ptr + total_written, reservation);
         total_written += reservation;
 
-        off_t new_off = impl->current_file_offset.fetch_add(static_cast<off_t>(reservation), std::memory_order_relaxed) +
-                        static_cast<off_t>(reservation);
-        if (impl->flags & O_APPEND) {
-            new_off = impl->logical_append_pos.fetch_add(static_cast<off_t>(reservation), std::memory_order_relaxed) +
-                      static_cast<off_t>(reservation);
-        }
-        off_t prev_max = impl->max_written_offset.load(std::memory_order_relaxed);
-        while (new_off > prev_max &&
-               !impl->max_written_offset.compare_exchange_weak(prev_max, new_off, std::memory_order_relaxed)) {
+        // 4. Commit bytes and release writer reference; enqueue if last reference after seal
+        raw_seg->committed_bytes.fetch_add(reservation, std::memory_order_release);
+        if (offset_in_seg + reservation == raw_seg->capacity) {
+            std::lock_guard<std::mutex> lock(impl->rotation_mutex);
+            if (impl->active_segment.get() == raw_seg) {
+                impl->seal_active_segment_locked();
+            }
         }
 
-        // 4. Commit bytes and enqueue if segment is sealed and fully committed
-        size_t committed =
-            raw_seg->committed_bytes.fetch_add(reservation, std::memory_order_acq_rel) + reservation;
-        if (raw_seg->is_sealed.load(std::memory_order_acquire) &&
-            committed >= raw_seg->sealed_size.load(std::memory_order_acquire)) {
-            if (!raw_seg->is_enqueued.exchange(true, std::memory_order_acq_rel)) {
-                SegmentPtr seg_ptr;
-                {
-                    std::lock_guard<std::mutex> lock(impl->rotation_mutex);
-                    if (impl->active_segment.get() == raw_seg) {
-                        impl->fast_active_seg.store(nullptr, std::memory_order_release);
-                        impl->active_segment.reset();
-                    }
-                    for (const auto& s : impl->pending_segments) {
-                        if (s.get() == raw_seg) {
-                            seg_ptr = s;
-                            break;
-                        }
+        if (raw_seg->active_writers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            SegmentPtr seg_ptr;
+            {
+                std::lock_guard<std::mutex> lock(impl->rotation_mutex);
+                for (const auto& s : impl->pending_segments) {
+                    if (s.get() == raw_seg) {
+                        seg_ptr = s;
+                        break;
                     }
                 }
-                if (seg_ptr) {
-                    impl->enqueue_sealed_segment(seg_ptr);
-                }
+            }
+            if (seg_ptr) {
+                impl->enqueue_sealed_segment(seg_ptr);
             }
         } else if (offset_in_seg == 0) {
             impl->triggerWriteTask(true);
@@ -778,8 +775,12 @@ ssize_t conveyor_read(conveyor_t* conv, void* buf, size_t count) {
             }
 
             if (impl->read_buffer.empty()) {
-                if (impl->read_eof_flag.load(std::memory_order_acquire) ||
-                    impl->stats.last_error_code.load(std::memory_order_acquire) != 0) {
+                int err = impl->stats.last_error_code.load(std::memory_order_acquire);
+                if (err != 0) {
+                    errno = err;
+                    return LIBCONVEYOR_ERROR;
+                }
+                if (impl->read_eof_flag.load(std::memory_order_acquire)) {
                     break;
                 }
                 impl->triggerReadTaskLocked();
@@ -799,13 +800,29 @@ ssize_t conveyor_read(conveyor_t* conv, void* buf, size_t count) {
         impl->last_read_end_offset = read_start_offset + total_read;
     }
 
+    ssize_t phase1_read = total_read;
+
     // Phase 2: Snoop pending and active write segments in chronological order
     {
         std::lock_guard<std::mutex> lock(impl->rotation_mutex);
+        if (impl->active_segment && impl->active_segment->data) {
+            off_t active_start = impl->active_segment->file_offset.load(std::memory_order_relaxed);
+            size_t active_reserved = impl->active_segment->reserved_cursor.load(std::memory_order_acquire);
+            off_t overlap_start = std::max(read_start_offset, active_start);
+            off_t overlap_end = std::min(read_start_offset + static_cast<off_t>(count),
+                                         active_start + static_cast<off_t>(active_reserved));
+            if (overlap_start < overlap_end &&
+                impl->active_segment->committed_bytes.load(std::memory_order_acquire) < active_reserved) {
+                impl->seal_active_segment_locked();
+            }
+        }
+
         for (const auto& seg : impl->pending_segments) {
             if (!seg || !seg->data) continue;
             off_t seg_start = seg->file_offset.load(std::memory_order_relaxed);
-            size_t seg_len = seg->committed_bytes.load(std::memory_order_acquire);
+            size_t seg_len = seg->is_sealed.load(std::memory_order_acquire)
+                                 ? seg->sealed_size.load(std::memory_order_acquire)
+                                 : seg->committed_bytes.load(std::memory_order_acquire);
             if (seg_len == 0) continue;
 
             off_t overlap_start = std::max(read_start_offset, seg_start);
@@ -813,12 +830,33 @@ ssize_t conveyor_read(conveyor_t* conv, void* buf, size_t count) {
                 std::min(read_start_offset + static_cast<off_t>(count), seg_start + static_cast<off_t>(seg_len));
 
             if (overlap_start < overlap_end) {
+                if (seg->is_sealed.load(std::memory_order_acquire)) {
+                    while (seg->committed_bytes.load(std::memory_order_acquire) < seg_len) {
+                        std::this_thread::yield();
+                    }
+                }
                 size_t dest_offset = static_cast<size_t>(overlap_start - read_start_offset);
                 size_t src_offset = static_cast<size_t>(overlap_start - seg_start);
                 size_t copy_len = static_cast<size_t>(overlap_end - overlap_start);
                 std::memcpy(ptr + dest_offset, static_cast<const char*>(seg->data) + src_offset, copy_len);
                 total_read = std::max(static_cast<ssize_t>(dest_offset + copy_len), total_read);
             }
+        }
+    }
+
+    if (total_read > phase1_read) {
+        std::lock_guard<std::mutex> read_lock(impl->read_mutex);
+        off_t new_read_end = read_start_offset + static_cast<off_t>(total_read);
+        if (impl->read_buffer.empty() &&
+            new_read_end > impl->read_head_in_storage.load(std::memory_order_relaxed)) {
+            impl->read_generation++;
+            if (impl->pread_in_flight) {
+                impl->read_buffer.reset_buffer();
+            } else {
+                impl->read_buffer.clear();
+            }
+            impl->read_head_in_storage.store(new_read_end, std::memory_order_relaxed);
+            impl->last_read_end_offset = new_read_end;
         }
     }
 
@@ -904,7 +942,8 @@ int conveyor_flush(conveyor_t* conv) {
     {
         std::unique_lock<std::mutex> flock(impl->flush_mutex);
         impl->flush_cv.wait(flock, [&]() {
-            return impl->pending_write_requests.load(std::memory_order_acquire) == 0 &&
+            return impl->unqueued_sealed_segments.load(std::memory_order_acquire) == 0 &&
+                   impl->pending_write_requests.load(std::memory_order_acquire) == 0 &&
                    impl->active_write_tasks.load(std::memory_order_acquire) == 0;
         });
     }
@@ -981,14 +1020,21 @@ ssize_t conveyor_submit_buffer(conveyor_t* conv, void* buf, size_t size, off_t o
     seg->reserved_cursor.store(size, std::memory_order_relaxed);
     seg->sealed_size.store(size, std::memory_order_relaxed);
     seg->committed_bytes.store(size, std::memory_order_release);
+    seg->active_writers.store(0, std::memory_order_relaxed);
     seg->is_sealed.store(true, std::memory_order_release);
-    seg->is_enqueued.store(true, std::memory_order_release);
+
+    off_t new_off = offset + static_cast<off_t>(size);
+    off_t prev_max = impl->max_written_offset.load(std::memory_order_relaxed);
+    while (new_off > prev_max &&
+           !impl->max_written_offset.compare_exchange_weak(prev_max, new_off, std::memory_order_relaxed)) {
+    }
 
     {
         std::lock_guard<std::mutex> lock(impl->rotation_mutex);
         impl->pending_segments.push_back(seg);
     }
 
+    impl->unqueued_sealed_segments.fetch_add(1, std::memory_order_acq_rel);
     impl->enqueue_sealed_segment(seg);
     return static_cast<ssize_t>(size);
 }
