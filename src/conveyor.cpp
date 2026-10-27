@@ -636,8 +636,10 @@ conveyor_t* conveyor_create(const conveyor_config_t* cfg) {
     impl->read_head_in_storage.store(impl->current_file_offset.load(std::memory_order_relaxed),
                                      std::memory_order_relaxed);
 
-    // Proactive read-ahead if opened in read-only mode with a read buffer
-    if ((impl->flags & O_ACCMODE) == O_RDONLY && init_r > 0) {
+    // Proactive read-ahead if opened in read-only mode or with read-intent buffer sizing
+    if (init_r > 0 && ((impl->flags & O_ACCMODE) == O_RDONLY ||
+                       (impl->handle != nullptr && (impl->flags & O_ACCMODE) == O_RDWR &&
+                        init_r > init_w && !(impl->flags & (O_CREAT | O_TRUNC))))) {
         std::lock_guard<std::mutex> lock(impl->read_mutex);
         impl->triggerReadTaskLocked();
     }
