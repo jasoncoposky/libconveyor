@@ -5,6 +5,9 @@
 #include <cstddef> // For size_t
 #include <algorithm> // For std::min
 #include <cstring> // For std::memcpy
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 namespace libconveyor {
 
@@ -15,14 +18,49 @@ struct RingBuffer {
     size_t tail = 0;
     size_t size = 0;
 
-    explicit RingBuffer(size_t cap)
-        : buffer(new char[cap > 0 ? cap : 1]), capacity(cap > 0 ? cap : 1) {
-        if (capacity >= 4096) {
-            char* p = buffer.get();
-            for (size_t off = 0; off < capacity; off += 4096) {
-                p[off] = 0;
+    static std::shared_ptr<char[]> allocate_pooled(size_t cap) {
+        size_t actual_cap = cap > 0 ? cap : 1;
+        static std::mutex s_mutex;
+        static std::unordered_map<size_t, std::vector<char*>> s_bins;
+        static size_t s_cached_bytes = 0;
+        constexpr size_t kMaxCached = 256ULL * 1024 * 1024;
+
+        char* raw = nullptr;
+        bool from_cache = false;
+        if (actual_cap >= 65536) {
+            std::lock_guard<std::mutex> lock(s_mutex);
+            auto it = s_bins.find(actual_cap);
+            if (it != s_bins.end() && !it->second.empty()) {
+                raw = it->second.back();
+                it->second.pop_back();
+                s_cached_bytes -= actual_cap;
+                from_cache = true;
             }
         }
+        if (!raw) {
+            raw = new char[actual_cap];
+            if (actual_cap >= 4096) {
+                for (size_t off = 0; off < actual_cap; off += 4096) {
+                    raw[off] = 0;
+                }
+            }
+        }
+        return std::shared_ptr<char[]>(raw, [actual_cap](char* p) {
+            if (!p) return;
+            if (actual_cap >= 65536) {
+                std::lock_guard<std::mutex> lock(s_mutex);
+                if (s_cached_bytes + actual_cap <= kMaxCached) {
+                    s_bins[actual_cap].push_back(p);
+                    s_cached_bytes += actual_cap;
+                    return;
+                }
+            }
+            delete[] p;
+        });
+    }
+
+    explicit RingBuffer(size_t cap)
+        : buffer(allocate_pooled(cap)), capacity(cap > 0 ? cap : 1) {
     }
 
     // Unrolls the circular buffer into a new larger linear buffer.
@@ -30,7 +68,7 @@ struct RingBuffer {
     void resize(size_t new_capacity) {
         if (new_capacity <= capacity) return;
 
-        std::shared_ptr<char[]> new_buffer(new char[new_capacity]);
+        std::shared_ptr<char[]> new_buffer = allocate_pooled(new_capacity);
 
         if (size > 0) {
             if (head > tail) {
@@ -51,7 +89,7 @@ struct RingBuffer {
     // Allocates a fresh backing array and resets indices so an in-flight unlocked
     // pread holding a shared_ptr to the old array cannot corrupt new data.
     void reset_buffer() {
-        buffer = std::shared_ptr<char[]>(new char[capacity]);
+        buffer = allocate_pooled(capacity);
         head = 0;
         tail = 0;
         size = 0;
