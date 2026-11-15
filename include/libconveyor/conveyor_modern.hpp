@@ -181,6 +181,10 @@ public:
                  raw.write_buffer_full_events,
                  raw.last_error_code};
   }
+
+  int last_error() const noexcept {
+    return impl_ ? conveyor_get_last_error(impl_.get()) : LIBCONVEYOR_ERROR;
+  }
 };
 
 } // namespace v2

@@ -189,6 +189,8 @@ struct ConveyorImpl {
     std::atomic<off_t> current_read_offset{0};
     std::atomic<off_t> logical_append_pos{0};
     std::atomic<off_t> max_written_offset{0};
+    std::atomic<uint64_t> write_epoch{0};
+    std::atomic<uint64_t> read_buffer_write_epoch{0};
 
     std::shared_ptr<ThreadPool> thread_pool;
 
@@ -203,6 +205,8 @@ struct ConveyorImpl {
     std::atomic<off_t> read_head_in_storage{0};
     uint64_t read_generation = 0; // Guarded by read_mutex
     bool pread_in_flight = false; // Guarded by read_mutex
+    size_t pread_in_flight_bytes = 0; // Guarded by read_mutex
+    size_t pending_skip_bytes = 0; // Guarded by read_mutex
     bool last_pread_short = false; // Guarded by read_mutex
     off_t last_read_end_offset = -1; // Guarded by read_mutex
     size_t sequential_read_hits = 0; // Guarded by read_mutex
@@ -452,6 +456,7 @@ struct ConveyorImpl {
                 // Remove from pending_segments and recycle to free_segments
                 {
                     std::lock_guard<std::mutex> lock(rotation_mutex);
+                    write_epoch.fetch_add(1, std::memory_order_release);
                     auto it = std::find(pending_segments.begin(), pending_segments.end(), seg);
                     if (it != pending_segments.end()) {
                         pending_segments.erase(it);
@@ -520,6 +525,7 @@ struct ConveyorImpl {
                 read_pos = read_head_in_storage.load(std::memory_order_relaxed);
                 gen = read_generation;
                 pread_in_flight = true;
+                pread_in_flight_bytes = n;
             }
 
             auto t0 = std::chrono::steady_clock::now();
@@ -530,6 +536,7 @@ struct ConveyorImpl {
             {
                 std::unique_lock<std::mutex> lock(read_mutex);
                 pread_in_flight = false;
+                pread_in_flight_bytes = 0;
                 if (gen != read_generation) {
                     // Buffer was invalidated by lseek or resized while pread was in flight
                     if (read_worker_stop_flag.load(std::memory_order_relaxed)) {
@@ -546,7 +553,22 @@ struct ConveyorImpl {
                     read_buffer.commit_write(static_cast<size_t>(bytes_read));
                     read_head_in_storage.fetch_add(static_cast<off_t>(bytes_read), std::memory_order_relaxed);
                     stats.bytes_read.fetch_add(static_cast<size_t>(bytes_read), std::memory_order_relaxed);
-                    if (static_cast<size_t>(bytes_read) < n) {
+                    if (pending_skip_bytes > 0) {
+                        size_t skipped = read_buffer.read(nullptr, pending_skip_bytes);
+                        pending_skip_bytes -= skipped;
+                        if (pending_skip_bytes > 0) {
+                            off_t target = read_head_in_storage.load(std::memory_order_relaxed) +
+                                           static_cast<off_t>(pending_skip_bytes);
+                            pending_skip_bytes = 0;
+                            read_buffer.clear();
+                            read_head_in_storage.store(target, std::memory_order_relaxed);
+                            last_pread_short = false;
+                            lock.unlock();
+                            read_cv_consumer.notify_all();
+                            continue;
+                        }
+                    }
+                    if (static_cast<size_t>(bytes_read) < n && !read_buffer.empty()) {
                         last_pread_short = true;
                         read_task_running.store(false, std::memory_order_release);
                         lock.unlock();
@@ -555,6 +577,11 @@ struct ConveyorImpl {
                     }
                     last_pread_short = false;
                 } else if (bytes_read == 0) {
+                    if (pending_skip_bytes > 0) {
+                        read_head_in_storage.fetch_add(static_cast<off_t>(pending_skip_bytes),
+                                                       std::memory_order_relaxed);
+                        pending_skip_bytes = 0;
+                    }
                     read_eof_flag.store(true, std::memory_order_release);
                     read_task_running.store(false, std::memory_order_release);
                     lock.unlock();
@@ -562,6 +589,11 @@ struct ConveyorImpl {
                     break;
                 } else {
                     if (errno == EINTR) continue;
+                    if (pending_skip_bytes > 0) {
+                        read_head_in_storage.fetch_add(static_cast<off_t>(pending_skip_bytes),
+                                                       std::memory_order_relaxed);
+                        pending_skip_bytes = 0;
+                    }
                     stats.last_error_code.store(errno ? errno : EIO, std::memory_order_release);
                     read_task_running.store(false, std::memory_order_release);
                     lock.unlock();
@@ -684,6 +716,7 @@ ssize_t conveyor_write(conveyor_t* conv, const void* buf, size_t count) {
         return LIBCONVEYOR_ERROR;
     }
 
+    impl->write_epoch.fetch_add(1, std::memory_order_release);
     const char* in_ptr = static_cast<const char*>(buf);
     size_t total_written = 0;
 
@@ -962,6 +995,7 @@ ssize_t conveyor_read(conveyor_t* conv, void* buf, size_t count) {
         if (impl->read_buffer.empty() &&
             new_read_end > impl->read_head_in_storage.load(std::memory_order_relaxed)) {
             impl->read_generation++;
+            impl->pending_skip_bytes = 0;
             if (impl->pread_in_flight) {
                 impl->read_buffer.reset_buffer();
             } else {
@@ -988,11 +1022,19 @@ off_t conveyor_lseek(conveyor_t* conv, off_t offset, int whence) {
     }
     auto* impl = reinterpret_cast<ConveyorImpl*>(conv);
 
+    const off_t cur_file = impl->current_file_offset.load(std::memory_order_relaxed);
+    if (whence == SEEK_CUR && offset == 0 && cur_file >= 0 &&
+        cur_file == impl->current_read_offset.load(std::memory_order_relaxed) &&
+        impl->write_epoch.load(std::memory_order_acquire) ==
+            impl->read_buffer_write_epoch.load(std::memory_order_relaxed)) {
+        return cur_file;
+    }
+
     off_t new_offset = offset;
     if (whence == SEEK_SET) {
         new_offset = offset;
     } else if (whence == SEEK_CUR) {
-        new_offset = impl->current_file_offset.load(std::memory_order_relaxed) + offset;
+        new_offset = cur_file + offset;
     } else if (whence == SEEK_END) {
         off_t storage_end = impl->ops.lseek ? impl->ops.lseek(impl->handle, 0, SEEK_END) : 0;
         if (storage_end < 0) storage_end = 0;
@@ -1018,8 +1060,15 @@ off_t conveyor_lseek(conveyor_t* conv, off_t offset, int whence) {
         return LIBCONVEYOR_ERROR;
     }
 
+    if (new_offset == cur_file &&
+        new_offset == impl->current_read_offset.load(std::memory_order_relaxed) &&
+        impl->write_epoch.load(std::memory_order_acquire) ==
+            impl->read_buffer_write_epoch.load(std::memory_order_relaxed)) {
+        return new_offset;
+    }
+
     // Seal active write segment if the write offset is changing
-    {
+    if ((impl->flags & O_ACCMODE) != O_RDONLY) {
         std::lock_guard<std::mutex> lock(impl->rotation_mutex);
         if (impl->active_segment) {
             size_t res_cur = std::min(impl->active_segment->reserved_cursor.load(std::memory_order_relaxed),
@@ -1035,15 +1084,50 @@ off_t conveyor_lseek(conveyor_t* conv, off_t offset, int whence) {
     impl->current_file_offset.store(new_offset, std::memory_order_relaxed);
     impl->current_read_offset.store(new_offset, std::memory_order_relaxed);
 
-    // Invalidate read cache and reposition storage read head
+    // Advance cursor in-window when possible; otherwise invalidate read cache and reposition storage read head
     {
         std::lock_guard<std::mutex> read_lock(impl->read_mutex);
+        const uint64_t cur_w_epoch = impl->write_epoch.load(std::memory_order_acquire);
+        const size_t avail = impl->read_buffer.available_data();
+        const off_t buf_end = impl->read_head_in_storage.load(std::memory_order_relaxed);
+        const off_t max_window_end =
+            buf_end + (impl->pread_in_flight ? static_cast<off_t>(impl->pread_in_flight_bytes) : 0);
+
+        if (cur_w_epoch == impl->read_buffer_write_epoch.load(std::memory_order_relaxed) &&
+            (avail > 0 || impl->pread_in_flight) && buf_end >= static_cast<off_t>(avail)) {
+            const off_t buf_unread_start =
+                buf_end - static_cast<off_t>(avail) + static_cast<off_t>(impl->pending_skip_bytes);
+            if (new_offset >= buf_unread_start && new_offset <= max_window_end) {
+                if (new_offset <= buf_end) {
+                    const size_t skip = static_cast<size_t>(new_offset - buf_unread_start);
+                    if (skip > 0) {
+                        impl->read_buffer.read(nullptr, skip);
+                    }
+                } else {
+                    if (avail > 0) {
+                        impl->read_buffer.read(nullptr, avail);
+                    }
+                    impl->pending_skip_bytes = static_cast<size_t>(new_offset - buf_end);
+                }
+                impl->last_read_end_offset = new_offset;
+                if (!impl->pread_in_flight &&
+                    !impl->read_eof_flag.load(std::memory_order_relaxed) &&
+                    !impl->last_pread_short &&
+                    impl->read_buffer.available_data() <= impl->read_buffer.capacity / 2) {
+                    impl->triggerReadTaskLocked();
+                }
+                return new_offset;
+            }
+        }
+
         impl->read_generation++;
+        impl->pending_skip_bytes = 0;
         if (impl->pread_in_flight) {
             impl->read_buffer.reset_buffer();
         } else {
             impl->read_buffer.clear();
         }
+        impl->read_buffer_write_epoch.store(cur_w_epoch, std::memory_order_relaxed);
         impl->read_eof_flag.store(false, std::memory_order_release);
         impl->last_pread_short = false;
         impl->read_head_in_storage.store(new_offset, std::memory_order_relaxed);
@@ -1104,6 +1188,15 @@ int conveyor_get_stats(conveyor_t* conv, conveyor_stats_t* stats) {
     return 0;
 }
 
+int conveyor_get_last_error(conveyor_t* conv) {
+    if (!conv) {
+        errno = EINVAL;
+        return LIBCONVEYOR_ERROR;
+    }
+    auto* impl = reinterpret_cast<ConveyorImpl*>(conv);
+    return impl->stats.last_error_code.load(std::memory_order_acquire);
+}
+
 int conveyor_clear_error(conveyor_t* conv) {
     if (!conv) return -1;
     auto* impl = reinterpret_cast<ConveyorImpl*>(conv);
@@ -1159,6 +1252,7 @@ ssize_t conveyor_submit_buffer(conveyor_t* conv, void* buf, size_t size, off_t o
 
     {
         std::lock_guard<std::mutex> lock(impl->rotation_mutex);
+        impl->write_epoch.fetch_add(1, std::memory_order_release);
         impl->pending_segments.push_back(seg);
     }
 

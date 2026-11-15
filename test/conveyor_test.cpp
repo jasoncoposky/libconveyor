@@ -1,4 +1,5 @@
 #include "libconveyor/conveyor.h"
+#include "libconveyor/conveyor_modern.hpp"
 #include <vector>
 #include <string>
 #include <cstring>
@@ -623,6 +624,261 @@ void test_destructor_teardown_race() {
     }
 }
 
+void test_lseek_cur_zero_and_same_offset_preserve_read_ahead_buffer() {
+    constexpr size_t kFileSize = 4 * 1024 * 1024; // 4 MiB
+    std::vector<uint8_t> backing(kFileSize);
+    for (size_t i = 0; i < kFileSize; ++i) {
+        backing[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+    }
+
+    struct CountingStorage {
+        const std::vector<uint8_t>* data;
+        std::atomic<int> pread_calls{0};
+        std::atomic<bool> saw_unaligned_pread{false};
+    } state{&backing};
+
+    conveyor_config_t cfg{};
+    cfg.handle = &state;
+    cfg.flags = O_RDONLY;
+    cfg.initial_read_size = 2 * 1024 * 1024;
+    cfg.max_read_size = 4 * 1024 * 1024;
+    cfg.read_chunk_size = 1024 * 1024; // 1 MiB prefetch chunks
+    cfg.ops.pread = [](storage_handle_t h, void* buf, size_t count, off_t offset) -> ssize_t {
+        auto* s = static_cast<CountingStorage*>(h);
+        if (offset < 0 || static_cast<size_t>(offset) >= s->data->size()) return 0;
+        s->pread_calls.fetch_add(1, std::memory_order_relaxed);
+        if ((offset % (1024 * 1024)) != 0) {
+            s->saw_unaligned_pread.store(true, std::memory_order_relaxed);
+        }
+        size_t avail = std::min(count, s->data->size() - static_cast<size_t>(offset));
+        std::memcpy(buf, s->data->data() + offset, avail);
+        return static_cast<ssize_t>(avail);
+    };
+    cfg.ops.lseek = [](storage_handle_t h, off_t offset, int whence) -> off_t {
+        auto* s = static_cast<CountingStorage*>(h);
+        if (whence == SEEK_END) return static_cast<off_t>(s->data->size()) + offset;
+        return offset;
+    };
+
+    conveyor_t* conv = conveyor_create(&cfg);
+    TEST_ASSERT(conv != nullptr, "conveyor_create returned nullptr");
+
+    errno = 0;
+    TEST_ASSERT(conveyor_lseek(nullptr, 0, SEEK_CUR) == LIBCONVEYOR_ERROR, "nullptr lseek should fail");
+    TEST_ASSERT(errno == EINVAL, "nullptr lseek should set EINVAL");
+
+    errno = 0;
+    TEST_ASSERT(conveyor_lseek(conv, -1, SEEK_SET) == LIBCONVEYOR_ERROR, "negative SEEK_SET should fail");
+    TEST_ASSERT(errno == EINVAL, "negative SEEK_SET should set EINVAL");
+
+    // Simulate iRODS rsDataObjRead calling lseek(0, SEEK_CUR) (and same-offset SEEK_SET) before EVERY 64 KiB read across 1 MiB:
+    std::vector<uint8_t> chunk(64 * 1024);
+    for (size_t off = 0; off < 1024 * 1024; off += chunk.size()) {
+        TEST_ASSERT(conveyor_lseek(conv, 0, SEEK_CUR) == static_cast<off_t>(off),
+                    "SEEK_CUR 0 returned unexpected offset");
+        TEST_ASSERT(conveyor_lseek(conv, static_cast<off_t>(off), SEEK_SET) == static_cast<off_t>(off),
+                    "same-offset SEEK_SET returned unexpected offset");
+        ssize_t n = conveyor_read(conv, chunk.data(), chunk.size());
+        TEST_ASSERT(n == static_cast<ssize_t>(chunk.size()), "conveyor_read short read");
+        TEST_ASSERT(std::memcmp(chunk.data(), backing.data() + off, chunk.size()) == 0,
+                    "conveyor_read data mismatch");
+    }
+
+    // With 1 MiB read_chunk_size, 16 reads of 64 KiB + lseek(0, SEEK_CUR) MUST NOT trigger 16 preads!
+    // At most initial synchronous read + 1-2 background prefetches (<= 4 total preads vs >= 16 if wiped).
+    TEST_ASSERT(state.pread_calls.load() <= 4,
+                "Expected <= 4 pread calls across 1 MiB sequential read with SEEK_CUR(0), got " +
+                    std::to_string(state.pread_calls.load()));
+
+    // Also test forward skip within already-prefetched window [1 MiB .. 2 MiB):
+    TEST_ASSERT(conveyor_lseek(conv, 1024 * 1024 + 32768, SEEK_SET) == static_cast<off_t>(1024 * 1024 + 32768),
+                "forward in-window SEEK_SET failed");
+    TEST_ASSERT(conveyor_read(conv, chunk.data(), 32768) == 32768, "post-skip read size mismatch");
+    TEST_ASSERT(std::memcmp(chunk.data(), backing.data() + 1024 * 1024 + 32768, 32768) == 0,
+                "post-skip read data mismatch");
+
+    // Second forward skip strictly inside already-committed [1 MiB + 64 KiB .. 2 MiB) window:
+    TEST_ASSERT(conveyor_lseek(conv, 1024 * 1024 + 98304, SEEK_SET) == static_cast<off_t>(1024 * 1024 + 98304),
+                "second forward in-window SEEK_SET failed");
+    TEST_ASSERT(conveyor_read(conv, chunk.data(), 32768) == 32768, "second post-skip read size mismatch");
+    TEST_ASSERT(std::memcmp(chunk.data(), backing.data() + 1024 * 1024 + 98304, 32768) == 0,
+                "second post-skip read data mismatch");
+
+    TEST_ASSERT(!state.saw_unaligned_pread.load(),
+                "Forward skip inside prefetched window invalidated buffer and caused unaligned pread");
+    TEST_ASSERT(state.pread_calls.load() <= 4,
+                "Forward skip inside prefetched window triggered unexpected preads: total=" +
+                    std::to_string(state.pread_calls.load()));
+
+    // Negative relative seek past 0 should fail cleanly without corrupting current offset
+    errno = 0;
+    TEST_ASSERT(conveyor_lseek(conv, -10 * 1024 * 1024, SEEK_CUR) == LIBCONVEYOR_ERROR,
+                "negative result SEEK_CUR should fail");
+    TEST_ASSERT(errno == EINVAL, "negative result SEEK_CUR should set EINVAL");
+
+    conveyor_destroy(conv);
+}
+
+void test_lseek_rdwr_write_invalidation_and_coalescing() {
+    struct RdwrStorage {
+        std::vector<uint8_t> data;
+        std::mutex mx;
+        std::atomic<int> pwrite_calls{0};
+    } st;
+    st.data.assign(128 * 1024, 'A');
+
+    conveyor_config_t cfg{};
+    cfg.handle = &st;
+    cfg.flags = O_RDWR;
+    cfg.initial_write_size = 512 * 1024;
+    cfg.max_write_size = 512 * 1024;
+    cfg.write_chunk_size = 256 * 1024;
+    cfg.initial_read_size = 128 * 1024;
+    cfg.max_read_size = 128 * 1024;
+    cfg.read_chunk_size = 64 * 1024;
+    cfg.ops.pread = [](storage_handle_t h, void* buf, size_t count, off_t offset) -> ssize_t {
+        auto* s = static_cast<RdwrStorage*>(h);
+        std::lock_guard<std::mutex> lk(s->mx);
+        if (offset < 0 || static_cast<size_t>(offset) >= s->data.size()) return 0;
+        size_t avail = std::min(count, s->data.size() - static_cast<size_t>(offset));
+        std::memcpy(buf, s->data.data() + offset, avail);
+        return static_cast<ssize_t>(avail);
+    };
+    cfg.ops.pwrite = [](storage_handle_t h, const void* buf, size_t count, off_t offset) -> ssize_t {
+        auto* s = static_cast<RdwrStorage*>(h);
+        s->pwrite_calls.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(s->mx);
+        if (static_cast<size_t>(offset) + count > s->data.size()) {
+            s->data.resize(static_cast<size_t>(offset) + count);
+        }
+        std::memcpy(s->data.data() + offset, buf, count);
+        return static_cast<ssize_t>(count);
+    };
+    cfg.ops.lseek = [](storage_handle_t h, off_t offset, int whence) -> off_t {
+        auto* s = static_cast<RdwrStorage*>(h);
+        std::lock_guard<std::mutex> lk(s->mx);
+        if (whence == SEEK_END) return static_cast<off_t>(s->data.size()) + offset;
+        return offset;
+    };
+
+    conveyor_t* conv = conveyor_create(&cfg);
+    TEST_ASSERT(conv != nullptr, "conveyor_create failed for O_RDWR");
+
+    // 1. Read first 512 bytes so [0..64 KiB) is prefetched in read_buffer
+    std::vector<char> rbuf(1024, 0);
+    TEST_ASSERT(conveyor_read(conv, rbuf.data(), 512) == 512, "initial O_RDWR read failed");
+    TEST_ASSERT(rbuf[0] == 'A' && rbuf[511] == 'A', "initial O_RDWR read content mismatch");
+
+    // 2. Write 4 x 1024-byte chunks starting at offset 512, calling lseek(0, SEEK_CUR) between writes
+    std::vector<char> wbuf(1024, 'W');
+    for (int i = 0; i < 4; ++i) {
+        TEST_ASSERT(conveyor_write(conv, wbuf.data(), wbuf.size()) == static_cast<ssize_t>(wbuf.size()),
+                    "O_RDWR write failed");
+        off_t expected_pos = 512 + static_cast<off_t>((i + 1) * wbuf.size());
+        TEST_ASSERT(conveyor_lseek(conv, 0, SEEK_CUR) == expected_pos,
+                    "SEEK_CUR(0) after write returned wrong offset");
+    }
+
+    // Flush so the segment leaves pending_segments and lands in backing storage
+    TEST_ASSERT(conveyor_flush(conv) == 0, "O_RDWR flush failed");
+    TEST_ASSERT(st.pwrite_calls.load() == 1,
+                "SEEK_CUR(0) between contiguous writes should not split segment; pwrite_calls=" +
+                    std::to_string(st.pwrite_calls.load()));
+
+    // 3. Seek back into [1024..2048) (which WAS inside the pre-write prefetched window!) and read:
+    //    must observe freshly flushed 'W' bytes, never stale pre-write 'A' bytes!
+    TEST_ASSERT(conveyor_lseek(conv, 1024, SEEK_SET) == 1024, "SEEK_SET to 1024 failed");
+    std::fill(rbuf.begin(), rbuf.end(), 0);
+    TEST_ASSERT(conveyor_read(conv, rbuf.data(), 1024) == 1024, "read after flushed overwrite failed");
+    TEST_ASSERT(std::memcmp(rbuf.data(), wbuf.data(), 1024) == 0,
+                "Read returned stale pre-write data instead of flushed overwrite");
+
+    conveyor_destroy(conv);
+}
+
+void test_get_last_error_does_not_reset_telemetry_counters() {
+    struct FailOrOkStorage {
+        bool fail = false;
+    } st;
+
+    conveyor_config_t cfg{};
+    cfg.handle = &st;
+    cfg.flags = O_WRONLY;
+    cfg.initial_write_size = 1024 * 1024;
+    cfg.max_write_size = 2 * 1024 * 1024;
+    cfg.write_chunk_size = 256 * 1024;
+    cfg.ops.pwrite = [](storage_handle_t h, const void*, size_t count, off_t) -> ssize_t {
+        auto* s = static_cast<FailOrOkStorage*>(h);
+        if (s->fail) {
+            errno = EIO;
+            return -1;
+        }
+        return static_cast<ssize_t>(count);
+    };
+
+    conveyor_t* conv = conveyor_create(&cfg);
+    TEST_ASSERT(conv != nullptr, "conveyor_create returned nullptr");
+
+    errno = 0;
+    TEST_ASSERT(conveyor_get_last_error(nullptr) == LIBCONVEYOR_ERROR,
+                "conveyor_get_last_error(nullptr) should return LIBCONVEYOR_ERROR");
+    TEST_ASSERT(errno == EINVAL, "conveyor_get_last_error(nullptr) should set errno = EINVAL");
+    TEST_ASSERT(conveyor_get_last_error(conv) == 0, "Healthy conveyor should report 0 error");
+
+    std::vector<char> payload(128 * 1024, 'x');
+    TEST_ASSERT(conveyor_write(conv, payload.data(), payload.size()) == static_cast<ssize_t>(payload.size()),
+                "conveyor_write failed");
+    TEST_ASSERT(conveyor_flush(conv) == 0, "conveyor_flush failed");
+
+    // Calling conveyor_get_last_error MUST NOT zero bytes_written in conveyor_get_stats!
+    TEST_ASSERT(conveyor_get_last_error(conv) == 0, "Healthy conveyor after flush should report 0");
+    conveyor_stats_t stats{};
+    TEST_ASSERT(conveyor_get_stats(conv, &stats) == 0, "conveyor_get_stats failed");
+    TEST_ASSERT(stats.bytes_written == payload.size(),
+                "conveyor_get_last_error must not reset bytes_written telemetry counter");
+
+    // Now inject an EIO error and verify conveyor_get_last_error reports EIO:
+    st.fail = true;
+    TEST_ASSERT(conveyor_write(conv, payload.data(), payload.size()) == static_cast<ssize_t>(payload.size()),
+                "buffered write before flush should succeed");
+    TEST_ASSERT(conveyor_flush(conv) == LIBCONVEYOR_ERROR, "flush should fail with EIO");
+    TEST_ASSERT(conveyor_get_last_error(conv) == EIO, "conveyor_get_last_error should report EIO");
+
+    TEST_ASSERT(conveyor_clear_error(conv) == 0, "conveyor_clear_error failed");
+    TEST_ASSERT(conveyor_get_last_error(conv) == 0, "conveyor_get_last_error should be 0 after clear_error");
+
+    conveyor_destroy(conv);
+
+    // Also verify libconveyor::v2::Conveyor::last_error() wrapper
+    st.fail = false;
+    libconveyor::v2::Config cfg_v2{};
+    cfg_v2.handle = &st;
+    cfg_v2.open_flags = O_WRONLY;
+    cfg_v2.write_capacity = 512 * 1024;
+    cfg_v2.read_capacity = 0;
+    cfg_v2.ops.pwrite = cfg.ops.pwrite;
+
+    auto res = libconveyor::v2::Conveyor::create(cfg_v2);
+    TEST_ASSERT(res.has_value(), "v2::Conveyor::create failed");
+    libconveyor::v2::Conveyor v2_conv = std::move(res.value());
+    libconveyor::v2::Conveyor moved_to = std::move(v2_conv);
+    TEST_ASSERT(v2_conv.last_error() == LIBCONVEYOR_ERROR,
+                "Moved-from v2::Conveyor::last_error() should return LIBCONVEYOR_ERROR");
+    TEST_ASSERT(moved_to.last_error() == 0, "Healthy v2::Conveyor::last_error() should return 0");
+
+    auto w_res = moved_to.write(payload);
+    TEST_ASSERT(w_res.has_value() && w_res.value() == payload.size(), "v2::Conveyor::write failed");
+    TEST_ASSERT(moved_to.flush().has_value(), "v2::Conveyor::flush failed");
+    TEST_ASSERT(moved_to.last_error() == 0, "Healthy v2::Conveyor::last_error() after flush should return 0");
+    TEST_ASSERT(moved_to.stats().bytes_written == payload.size(),
+                "v2::Conveyor::last_error() must not zero stats().bytes_written");
+
+    st.fail = true;
+    TEST_ASSERT(moved_to.write(payload).has_value(), "v2::Conveyor buffered write failed");
+    TEST_ASSERT(!moved_to.flush().has_value(), "v2::Conveyor::flush should fail on EIO");
+    TEST_ASSERT(moved_to.last_error() == EIO, "v2::Conveyor::last_error() should return EIO");
+}
+
 
 int main(int argc, char **argv) {
     test_create_destroy();
@@ -639,6 +895,9 @@ int main(int argc, char **argv) {
     test_sticky_error_propagation();
     test_clear_error();
     test_destructor_teardown_race();
+    test_lseek_cur_zero_and_same_offset_preserve_read_ahead_buffer();
+    test_lseek_rdwr_write_invalidation_and_coalescing();
+    test_get_last_error_does_not_reset_telemetry_counters();
 
     if (g_test_failed) {
         std::cerr << "!!! One or more tests FAILED !!!" << std::endl;
