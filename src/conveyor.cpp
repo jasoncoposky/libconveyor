@@ -1,4 +1,5 @@
 #include "libconveyor/conveyor.h"
+#include "libconveyor/detail/kalman_bdp.hpp"
 #include "libconveyor/detail/ring_buffer.h"
 #include "libconveyor/detail/ThreadPool.hpp"
 #include <concurrentqueue.h>
@@ -165,7 +166,9 @@ struct ConveyorImpl {
     size_t read_chunk_size = 32 * 1024 * 1024;
     size_t initial_write_capacity = 0;
     size_t max_write_capacity = 0;
+    size_t initial_read_capacity = 0;
     size_t max_read_capacity = 0;
+    KalmanBdpController read_bdp_kf;
     std::atomic<size_t> current_write_capacity{0};
 
     moodycamel::ConcurrentQueue<SegmentPtr> free_segments;
@@ -177,19 +180,22 @@ struct ConveyorImpl {
     alignas(64) std::atomic<Segment*> fast_active_seg{nullptr};
     alignas(64) std::atomic<uint32_t> active_fast_writers{0};
     std::deque<SegmentPtr> pending_segments; // Guarded by rotation_mutex (FIFO order for snooping)
+    alignas(64) std::atomic<size_t> pending_segments_count{0};
 
     std::mutex flush_mutex;
     std::condition_variable flush_cv;
+    std::mutex idle_mutex;
+    std::condition_variable idle_cv;
     std::atomic<bool> write_worker_stop_flag{false};
     std::atomic<int> active_write_tasks{0};
     std::atomic<int> pending_write_requests{0};
     std::atomic<int> unqueued_sealed_segments{0};
 
-    std::atomic<off_t> current_file_offset{0};
-    std::atomic<off_t> current_read_offset{0};
-    std::atomic<off_t> logical_append_pos{0};
+    alignas(64) std::atomic<off_t> current_file_offset{0};
+    alignas(64) std::atomic<off_t> current_read_offset{0};
+    alignas(64) std::atomic<off_t> logical_append_pos{0};
     std::atomic<off_t> max_written_offset{0};
-    std::atomic<uint64_t> write_epoch{0};
+    alignas(64) std::atomic<uint64_t> write_epoch{0};
     std::atomic<uint64_t> read_buffer_write_epoch{0};
 
     std::shared_ptr<ThreadPool> thread_pool;
@@ -235,9 +241,13 @@ struct ConveyorImpl {
           read_chunk_size(r_chunk),
           initial_write_capacity(init_w_cap),
           max_write_capacity(max_w_cap),
+          initial_read_capacity(init_r_cap),
           max_read_capacity(max_r_cap),
           read_buffer(init_r_cap ? init_r_cap : 1) {
         thread_pool = ThreadPool::get_shared_instance();
+        if (init_r_cap > 0 && max_r_cap > init_r_cap) {
+            read_bdp_kf.init(init_r_cap, max_r_cap);
+        }
 
         if (init_w_cap > 0 && w_chunk > 0) {
             if (init_w_cap >= 128 * 1024 * 1024 && max_w_cap > init_w_cap && w_chunk >= 1024 * 1024) {
@@ -258,6 +268,7 @@ struct ConveyorImpl {
         write_worker_stop_flag.store(true, std::memory_order_release);
         read_worker_stop_flag.store(true, std::memory_order_release);
         free_segment_cv.notify_all();
+        idle_cv.notify_all();
         read_cv_consumer.notify_all();
 
         {
@@ -301,6 +312,7 @@ struct ConveyorImpl {
         pending_write_requests.fetch_add(1, std::memory_order_acq_rel);
         write_queue.enqueue({seg});
         unqueued_sealed_segments.fetch_sub(1, std::memory_order_acq_rel);
+        idle_cv.notify_all();
         triggerWriteTask();
     }
 
@@ -311,7 +323,7 @@ struct ConveyorImpl {
 
         fast_active_seg.store(nullptr, std::memory_order_seq_cst);
         // Wait for any thread currently inside the lock-free reservation window
-        while (active_fast_writers.load(std::memory_order_seq_cst) > 0) {
+        while (active_fast_writers.load(std::memory_order_acquire) > 0) {
             std::this_thread::yield();
         }
 
@@ -326,6 +338,7 @@ struct ConveyorImpl {
             auto it = std::find(pending_segments.begin(), pending_segments.end(), seg);
             if (it != pending_segments.end()) {
                 pending_segments.erase(it);
+                pending_segments_count.fetch_sub(1, std::memory_order_release);
             }
             seg->reset(0);
             free_segments.enqueue(seg);
@@ -379,8 +392,14 @@ struct ConveyorImpl {
                     size_t last_cursor = cur_fast->reserved_cursor.load(std::memory_order_relaxed);
                     bool interrupted = false;
                     int idle_ticks = 0;
-                    while (idle_ticks < 50) {
-                        std::this_thread::sleep_for(std::chrono::microseconds(200));
+                    while (idle_ticks < 5) {
+                        {
+                            std::unique_lock<std::mutex> ilock(idle_mutex);
+                            idle_cv.wait_for(ilock, std::chrono::milliseconds(2), [this]() {
+                                return write_worker_stop_flag.load(std::memory_order_acquire) ||
+                                       pending_write_requests.load(std::memory_order_acquire) > 0;
+                            });
+                        }
                         if (write_worker_stop_flag.load(std::memory_order_acquire) ||
                             pending_write_requests.load(std::memory_order_acquire) > 0) {
                             interrupted = true;
@@ -460,6 +479,7 @@ struct ConveyorImpl {
                     auto it = std::find(pending_segments.begin(), pending_segments.end(), seg);
                     if (it != pending_segments.end()) {
                         pending_segments.erase(it);
+                        pending_segments_count.fetch_sub(1, std::memory_order_release);
                     }
                 }
 
@@ -576,6 +596,19 @@ struct ConveyorImpl {
                         break;
                     }
                     last_pread_short = false;
+                    if (max_read_capacity > initial_read_capacity) {
+                        size_t new_cap = read_bdp_kf.observe(
+                            static_cast<size_t>(bytes_read), static_cast<double>(lat_us) * 1e-6, t1);
+                        if (new_cap > read_buffer.capacity) {
+                            read_buffer.resize(new_cap);
+                            read_chunk_size = std::max(read_chunk_size, new_cap);
+                        } else if (new_cap > 0 && new_cap < read_buffer.capacity &&
+                                   new_cap >= read_buffer.available_data() &&
+                                   new_cap >= initial_read_capacity) {
+                            read_buffer.shrink(new_cap);
+                            read_chunk_size = std::clamp(new_cap, initial_read_capacity, max_read_capacity);
+                        }
+                    }
                 } else if (bytes_read == 0) {
                     if (pending_skip_bytes > 0) {
                         read_head_in_storage.fetch_add(static_cast<off_t>(pending_skip_bytes),
@@ -735,7 +768,7 @@ ssize_t conveyor_write(conveyor_t* conv, const void* buf, size_t count) {
         // 1. Lock-free fast path reservation
         if (impl->fast_active_seg.load(std::memory_order_relaxed) != nullptr) {
             impl->active_fast_writers.fetch_add(1, std::memory_order_seq_cst);
-            raw_seg = impl->fast_active_seg.load(std::memory_order_seq_cst);
+            raw_seg = impl->fast_active_seg.load(std::memory_order_acquire);
             if (raw_seg && !raw_seg->is_sealed.load(std::memory_order_relaxed) &&
                 raw_seg->reserved_cursor.load(std::memory_order_relaxed) < raw_seg->capacity) {
                 size_t cur = raw_seg->reserved_cursor.fetch_add(remaining, std::memory_order_acq_rel);
@@ -806,6 +839,7 @@ ssize_t conveyor_write(conveyor_t* conv, const void* buf, size_t count) {
                                   : impl->current_file_offset.load(std::memory_order_relaxed);
             next_seg->reset(start_off);
             impl->pending_segments.push_back(next_seg);
+            impl->pending_segments_count.fetch_add(1, std::memory_order_release);
             impl->active_segment = next_seg;
             impl->fast_active_seg.store(next_seg.get(), std::memory_order_seq_cst);
             continue;
@@ -859,9 +893,10 @@ ssize_t conveyor_read(conveyor_t* conv, void* buf, size_t count) {
     char* ptr = static_cast<char*>(buf);
     ssize_t total_read = 0;
     off_t read_start_offset = impl->current_read_offset.load(std::memory_order_relaxed);
+    const bool has_pending = impl->pending_segments_count.load(std::memory_order_acquire) > 0;
 
     bool covered_by_snoop = false;
-    {
+    if (has_pending) {
         std::lock_guard<std::mutex> lock(impl->rotation_mutex);
         for (const auto& seg : impl->pending_segments) {
             if (!seg || !seg->data) continue;
@@ -896,6 +931,7 @@ ssize_t conveyor_read(conveyor_t* conv, void* buf, size_t count) {
                                              std::max(impl->read_buffer.capacity * 2, count * 2));
                 impl->read_buffer.resize(target_cap);
                 impl->read_chunk_size = std::max(impl->read_chunk_size, target_cap / 2);
+                impl->read_bdp_kf.current_bucket = impl->read_buffer.capacity;
             }
         }
 
@@ -945,7 +981,7 @@ ssize_t conveyor_read(conveyor_t* conv, void* buf, size_t count) {
     ssize_t phase1_read = total_read;
 
     // Phase 2: Snoop pending and active write segments in chronological order
-    {
+    if (has_pending || impl->pending_segments_count.load(std::memory_order_acquire) > 0) {
         std::lock_guard<std::mutex> lock(impl->rotation_mutex);
         if (impl->active_segment && impl->active_segment->data) {
             off_t active_start = impl->active_segment->file_offset.load(std::memory_order_relaxed);
@@ -1007,9 +1043,9 @@ ssize_t conveyor_read(conveyor_t* conv, void* buf, size_t count) {
     }
 
     if (total_read > 0) {
-        impl->current_read_offset.fetch_add(static_cast<off_t>(total_read), std::memory_order_relaxed);
-        impl->current_file_offset.store(impl->current_read_offset.load(std::memory_order_relaxed),
-                                        std::memory_order_relaxed);
+        off_t new_off = impl->current_read_offset.fetch_add(static_cast<off_t>(total_read), std::memory_order_relaxed) +
+                        static_cast<off_t>(total_read);
+        impl->current_file_offset.store(new_off, std::memory_order_relaxed);
     }
 
     return total_read;
@@ -1254,6 +1290,7 @@ ssize_t conveyor_submit_buffer(conveyor_t* conv, void* buf, size_t size, off_t o
         std::lock_guard<std::mutex> lock(impl->rotation_mutex);
         impl->write_epoch.fetch_add(1, std::memory_order_release);
         impl->pending_segments.push_back(seg);
+        impl->pending_segments_count.fetch_add(1, std::memory_order_release);
     }
 
     impl->unqueued_sealed_segments.fetch_add(1, std::memory_order_acq_rel);

@@ -63,11 +63,21 @@ struct RingBuffer {
         : buffer(allocate_pooled(cap)), capacity(cap > 0 ? cap : 1) {
     }
 
-    // Unrolls the circular buffer into a new larger linear buffer.
+    // Unrolls the circular buffer into a new linear buffer of `new_capacity`.
     // Thread-Safety: Must be called under lock.
     void resize(size_t new_capacity) {
         if (new_capacity <= capacity) return;
+        reallocate(new_capacity);
+    }
 
+    // Shrinks the circular buffer to `new_capacity` when `new_capacity >= size`.
+    // Thread-Safety: Must be called under lock.
+    void shrink(size_t new_capacity) {
+        if (new_capacity >= capacity || new_capacity < size || new_capacity == 0) return;
+        reallocate(new_capacity);
+    }
+
+    void reallocate(size_t new_capacity) {
         std::shared_ptr<char[]> new_buffer = allocate_pooled(new_capacity);
 
         if (size > 0) {
@@ -82,7 +92,7 @@ struct RingBuffer {
 
         buffer = std::move(new_buffer);
         capacity = new_capacity;
-        head = size % capacity;
+        head = (size == capacity) ? 0 : size;
         tail = 0;
     }
 
@@ -101,7 +111,8 @@ struct RingBuffer {
 
     void commit_write(size_t bytes_written) {
         if (bytes_written == 0) return;
-        head = (head + bytes_written) % capacity;
+        head += bytes_written;
+        if (head >= capacity) head -= capacity;
         size += bytes_written;
     }
 
@@ -117,7 +128,8 @@ struct RingBuffer {
         if (bytes_to_write > first_chunk_len) {
             std::memcpy(buffer.get(), data + first_chunk_len, bytes_to_write - first_chunk_len);
         }
-        head = (head + bytes_to_write) % capacity;
+        head += bytes_to_write;
+        if (head >= capacity) head -= capacity;
         size += bytes_to_write;
 
         return bytes_to_write;
@@ -136,7 +148,8 @@ struct RingBuffer {
             }
         }
 
-        tail = (tail + bytes_to_read) % capacity;
+        tail += bytes_to_read;
+        if (tail >= capacity) tail -= capacity;
         size -= bytes_to_read;
         return bytes_to_read;
     }
