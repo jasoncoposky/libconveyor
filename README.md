@@ -2,100 +2,103 @@
   <img src="assets/libconveyor_logo.jpg" alt="libconveyor Logo" width="500"/>
 </p>
 
-# libconveyor: High-Performance I/O Buffering Library
+# libconveyor: High-Performance Zero-Copy I/O Buffering Library
 
 [![License](https://img.shields.io/badge/License-BSD_3--Clause-blue.svg)](https://opensource.org/licenses/BSD-3-Clause)
 
-`libconveyor` is a cross-platform C++20 library designed to significantly accelerate I/O operations by implementing a highly efficient, asynchronous, and adaptive buffering layer between the application and the underlying storage system.
+`libconveyor` is a cross-platform C11/C++20 library designed to accelerate I/O operations with a **zero-copy, zero-latency**, asynchronous, and adaptive buffering layer between applications and underlying storage backends.
 
 ## Key Features
 
-- **Extreme Handoff (1000x Speedup)**: Achieve spectacular I/O acceleration by decoupling application threads from slow backend storage.
-- **Zero-Copy Segment Pool**: High-performance API for direct ownership handoff of pre-allocated, hardware-aligned memory segments.
-- **Lock-Free Atomic Reservation**: Uses atomic cursors to allow multiple threads to submit data in parallel without central mutex contention.
-- **Compute Foundation (Citor)**: Leverages the **citor** high-performance thread pool for sub-microsecond task dispatch and hardware-topology awareness.
-- **Wait-Free Metadata Queue**: Integrated **moodycamel::ConcurrentQueue** for zero-latency task handoff between producers and workers.
-- **Eager Prefaulted Headroom**: Pre-allocates and prefaults up to 8GB of Segment Pool to eliminate "Page Fault Storms" on the hot path.
-- **Adaptive Buffer Management**: Automatically scales I/O buffers from 32MB up to 2GB based on workload demand and latency.
-- **Read-Ahead Prefetching**: Proactively fetches massive data chunks (configurable up to 128MB+) to serve reads at RAM speeds.
-- **Unified C/C++ API**: Provides a stable C-style interface for easy integration into legacy and modern systems.
+- **Extreme Handoff (>3,000x Speedup)**: Decouples application threads from high-latency storage backends with sub-microsecond write handoff and multi-gigabyte/s throughput.
+- **Zero-Copy Pinned Read Views (`conveyor_read_peek` / `v2::ReadView`)**: Exposes contiguous `std::span<const uint8_t>` slices directly from prefetched read segments (or unflushed write segments) with refcount pinning and automatic RAII unpinning — ideal for zero-copy HTTP streaming, in-place hashing/decompression (BLAKE3, Snappy, RS), and VFS/FUSE paths.
+- **Zero-Copy Write Segment Pool (`conveyor_get_buffer` / `conveyor_submit_buffer`)**: Direct ownership handoff of pre-allocated, 4 KiB-aligned memory segments with on-demand pool growth.
+- **Multi-Worker Parallel Read-Ahead (`ReadPipeline`)**: FIFO queue of pooled read segments supporting up to 4 concurrent in-flight `pread` workers, zero-copy resizing (no ring unroll `memcpy`), and in-window `lseek` preservation.
+- **Kalman BDP Adaptive Sizing (`KalmanBdpController`)**: Models smoothed throughput, rate-of-change, and backend I/O latency to estimate the Bandwidth-Delay Product and dynamically scale read buffers across power-of-2 size buckets with hysteresis.
+- **Lock-Free Atomic Write Reservation (`WritePipeline`)**: Cache-line-aligned atomic cursors allow multiple threads to reserve slices and copy in parallel outside mutexes, with a lock-free snoop bypass when no writes are pending.
+- **Unified Lock-Sharded `BufferPool`**: Shared power-of-2 slab pool (64 KiB–128 MiB buckets with per-bucket mutexes, plus exact-size fallback and parallel page pre-faulting) serving both read and write segments.
+- **Lock-Free Persistent `ThreadPool`**: Backed by `moodycamel::ConcurrentQueue` for zero-mutex task dispatch and stack-packed `parallel_for` execution.
+- **Strict C11 & Modern C++20 APIs**: Valid C11 public header ([conveyor.h](include/libconveyor/conveyor.h)) plus an ergonomic RAII C++20 wrapper ([conveyor_modern.hpp](include/libconveyor/conveyor_modern.hpp)).
 
-## Performance & Scalability (Verified Production Build)
+## Performance & Scalability (Verified Release Build)
 
-`libconveyor` is designed for extreme throughput on high-latency links. The metrics below represent a Release build (`-O3`) running against the benchmark suite with simulated backend latency (1–2 ms).
+The metrics below were measured on a Release build (`-O3`) running solo sequential benchmarks against simulated backend latency (100 µs–2 ms):
 
 | Metric | Raw POSIX (Blocking) | **libconveyor** (Async) | Speedup |
 | :--- | :--- | :--- | :--- |
-| **Write Latency (Avg, 4 KB blocks @ 2 ms)** | 2,123 μs | **0.74 μs** | **~2,868x** |
-| **Write Handoff Throughput (10 MB / 4 KB @ 2 ms)** | 1.84 MB/s | **4,965.46 MB/s** | **2,698.6x** |
-| **Read Latency (Avg, 4 KB blocks @ 2 ms)** | 2,123 μs | **3.74 μs** | **~567x** |
-| **Read Throughput (Prefetching, 10 MB / 4 KB @ 2 ms)** | 1.84 MB/s | **1,030.40 MB/s** | **559.9x** |
-| **Mixed Workload (Concurrent Write + Read @ 100 μs)** | - | **3,504.79 MB/s** (`2.85 ms`) | - |
-| **Parallel 1 GB Write + Disk Flush (1–16 Threads @ 1 ms)** | - | **653.94–898.82 MB/s** (`1.14–1.57 s`) | - |
+| **Write Latency (Avg, 4 KB blocks @ 2 ms)** | 2,621.96 µs | **0.77 µs** (P99: 1.17 µs) | **~3,405x** |
+| **Write Handoff Throughput (10 MB / 4 KB @ 2 ms)** | 1.49 MB/s | **4,761.19 MB/s** (`2.10 ms`) | **3,196.1x** |
+| **Read Latency (Avg, 4 KB blocks @ 2 ms)** | 2,107.00 µs | **2.99 µs** | **~705x** |
+| **Parallel Read-Ahead Throughput (10 MB / 4 KB @ 2 ms)** | 1.85 MB/s | **1,276.42 MB/s** (`7.83 ms`) | **688.5x** |
+| **Mixed Workload (5 MB Write + 5 MB Read @ 100 µs)** | - | **3,929.82 MB/s** (`2.54 ms`) | - |
+| **Pure Multi-Thread 1 GB Handoff (8 Threads, No-Op Backend)** | - | **27,666.80 MB/s** (`0.037 s`) | **7.11x vs 1T** |
+| **Parallel 1 GB Write + Disk Flush (1–16 Threads @ 1 ms)** | - | **~700–1,140 MB/s** *(OS page-cache bound)* | - |
 
-*Simulated 1–2 ms backend latency (`conveyor_benchmark`, `conveyor_read_benchmark`, `conveyor_mixed_benchmark`, `conveyor_multi_benchmark`). Single-stream write throughput reflects application-to-conveyor enqueue speed; parallel 1 GB benchmark includes full end-to-end `conveyor_flush` to disk.*
+*Benchmarks: `conveyor_benchmark`, `conveyor_read_benchmark`, `conveyor_mixed_benchmark`, `conveyor_multi_benchmark`.*
 
-### Extreme Scalability (2,000 Simultaneous Streams)
-| Foundation | Total Time | Throughput | Result |
-| :--- | :--- | :--- | :--- |
-| **Dedicated Threads** | 14.9s | 16.7 MB/s | System Unstable |
-| **Citor Tasks** | **2.5s** | **97.8 MB/s** | **~6x Speedup** |
+## Architecture
 
-*Simulated 1ms backend latency. Benchmarks run on standard hardware.*
+`ConveyorImpl` is structured as a thin facade composing focused, testable internal pipelines:
 
-## Key Architectural Features
+1. **`WritePipeline` ([write_pipeline.hpp](include/libconveyor/detail/write_pipeline.hpp))**: Lock-free fast-path atomic reservation (`Segment`), cache-line-aligned cursors, FIFO snoop registry, condition-variable idle auto-flush, and multi-worker parallel `pwrite` flushing (up to 16 workers for large chunks).
+2. **`ReadPipeline` ([read_pipeline.hpp](include/libconveyor/detail/read_pipeline.hpp))**: Multi-worker parallel `pread` prefetching over pooled `ReadSegment`s, `KalmanBdpController` adaptive sizing, gap-free short-read/EOF handling, and in-window `lseek` cursor advancement.
+3. **`BufferPool` ([buffer_pool.hpp](include/libconveyor/detail/buffer_pool.hpp))**: Lock-sharded aligned slab allocator with parallel pre-faulting (`>= 1 MiB`) shared across read segments, write segments, and external zero-copy buffers.
+4. **`Telemetry` ([telemetry.hpp](include/libconveyor/detail/telemetry.hpp))**: Lock-free atomic window counters and persistent sticky error propagation (`conveyor_get_last_error` / `conveyor_clear_error`).
 
-### 1. Parallel "Reserve-and-Copy" Handoff
-Unlike standard buffers that lock during the entire copy, `libconveyor` uses an atomic reservation system. Multiple threads can reserve slices of the 32MB segment and perform their `memcpy` operations in parallel, completely bypassing global mutex contention on the hot path.
+## Test Rigor
 
-### 2. Enterprise Scaling & Stability
-Built for high-concurrency server environments (like iRODS).
-*   **Persistent Singleton Engine:** Background worker threads are managed via a persistent, reference-counted singleton. This amortizes calibration costs and eliminates affinity races during rapid creation/destruction cycles.
-*   **Adaptive Buffer Management:** Starts with conservative initial allocations and grows on-demand, minimizing the memory footprint for small files while scaling to 2GB+ for massive data movements.
-
-### 3. Snoop Pattern Consistency
-Ensures strict read-after-write consistency. `conveyor_read` intelligently "snoops" the active write buffers and overlays unflushed data over the storage-backed read cache. This allows for sub-100μs read latencies without risking stale data.
-
-### 4. Shared Ownership & Robust Lifecycle
-Built for mission-critical services.
-*   **Memory Safety:** Uses a shared-ownership model for I/O segments to eliminate race-induced use-after-free or double-free scenarios.
-*   **Deterministic Shutdown:** Instance-owned thread pools ensure clean teardown without static destructor races or affinity conflicts.
-
-- **Enterprise-Grade Stability**: Achieved **96.15% line coverage** in core logic through rigorous unit and multi-threaded stress testing.
-...
-## Test Rigor & Coverage
-
-`libconveyor` is developed with a "Verification First" philosophy.
-- **96.15% Code Coverage**: Verified via `gcov` and `lcov` for the core I/O logic (`conveyor.cpp`).
-- **Parallel Stress Testing**: Includes a dedicated multi-threaded suite that simulates intense producer-consumer contention to hunt for race conditions.
-- **Shared Ownership Verification**: Specialized tests ensure memory safety and zero leaks during asynchronous flush and prefetch cycles.
-- **Corner Case Hardening**: Extensive coverage for partial OS writes, early EOF conditions, and I/O error propagation.
+- **10/10 CTest Suites Passing**: Covers basic I/O, `O_RDWR` snoop consistency, in-window/no-op `lseek` preservation, partial I/O & short reads, illegal operations, multi-instance isolation, multi-threaded concurrent read/write stress, adaptive scaling, and zero-copy `ReadView` streaming/pinning.
+- **C11 Header Verification**: `conveyor.h` is verified with `gcc -x c -std=c11 -fsyntax-only`.
 
 ## Installation & Usage
 
-### 1. Build
+### 1. Build & Test
 ```bash
 mkdir build && cd build
 cmake .. -DCMAKE_BUILD_TYPE=Release
-make -j$(nproc)
+cmake --build . -j$(nproc)
+ctest --output-on-failure
 ```
 
-### 2. Zero-Copy Usage (Maximum Performance)
+### 2. Zero-Copy Pinned Read View (C++20)
+```cpp
+#include "libconveyor/conveyor_modern.hpp"
+
+libconveyor::v2::Config cfg;
+cfg.handle = handle;
+cfg.ops = ops;
+cfg.open_flags = O_RDONLY;
+cfg.read_capacity = 256 * 1024;
+cfg.max_read_capacity = 16 * 1024 * 1024; // Enables Kalman BDP scaling
+
+auto conv = std::move(libconveyor::v2::Conveyor::create(cfg).value());
+while (true) {
+    auto view = std::move(conv.peek(256 * 1024).value());
+    if (view.empty()) break; // EOF
+
+    std::span<const uint8_t> chunk = view.span();
+    // Hash, decode, or stream `chunk` directly with zero intermediate copy...
+    view.consume_all(); // Unpins segment and advances cursor
+}
+```
+
+### 3. Zero-Copy Write Segment Pool (C API)
 ```c
 #include "libconveyor/conveyor.h"
 
 size_t size = 0;
 void* buf = conveyor_get_buffer(conv, &size);
-// Write data directly into buf...
+// Populate buf directly...
 conveyor_submit_buffer(conv, buf, actual_count, file_offset);
 ```
 
-### 3. POSIX-like Usage
+### 4. POSIX-like Usage (C API)
 ```c
 conveyor_write(conv, application_ptr, data_len);
+conveyor_read(conv, dest_ptr, read_len);
+conveyor_lseek(conv, offset, SEEK_SET);
+conveyor_flush(conv);
 ```
-
-Detailed API documentation is available in [API.md](API.md).
 
 ## License
 
