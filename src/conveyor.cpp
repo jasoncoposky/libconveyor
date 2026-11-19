@@ -1,4 +1,5 @@
 #include "libconveyor/conveyor.h"
+#include "libconveyor/detail/buffer_pool.hpp"
 #include "libconveyor/detail/kalman_bdp.hpp"
 #include "libconveyor/detail/ring_buffer.h"
 #include "libconveyor/detail/ThreadPool.hpp"
@@ -27,81 +28,6 @@
 #endif
 
 namespace libconveyor {
-
-class GlobalBufferCache {
-public:
-    static GlobalBufferCache& instance() {
-        static GlobalBufferCache* inst = new GlobalBufferCache();
-        return *inst;
-    }
-
-    void* acquire(size_t size, size_t alignment) {
-        if (size >= 65536) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            auto it = bins_.find(size);
-            if (it != bins_.end() && !it->second.empty()) {
-                void* ptr = it->second.back();
-                it->second.pop_back();
-                cached_bytes_ -= size;
-                return ptr;
-            }
-        }
-        void* raw_ptr = nullptr;
-        if (posix_memalign(&raw_ptr, alignment, size) == 0 && raw_ptr != nullptr) {
-            if (size >= 1024 * 1024) {
-                char* p = static_cast<char*>(raw_ptr);
-                size_t num_pages = size / 4096;
-                ThreadPool::get_shared_instance()->parallel_for(0, num_pages, [p](size_t begin, size_t end) {
-                    for (size_t i = begin; i < end; ++i) {
-                        p[i * 4096] = 0;
-                    }
-                });
-            }
-            return raw_ptr;
-        }
-        return nullptr;
-    }
-
-    void prewarm(size_t total_bytes, size_t chunk_size, size_t alignment) {
-        if (chunk_size < 1024 * 1024) return;
-        size_t target = std::min(total_bytes, kMaxCachedBytes);
-        size_t count = target / chunk_size;
-        std::vector<void*> to_release;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            size_t existing = bins_[chunk_size].size();
-            if (existing >= count) return;
-            count -= existing;
-        }
-        to_release.reserve(count);
-        for (size_t i = 0; i < count; ++i) {
-            void* p = acquire(chunk_size, alignment);
-            if (p) to_release.push_back(p);
-        }
-        for (void* p : to_release) {
-            release(p, chunk_size);
-        }
-    }
-
-    void release(void* ptr, size_t size) {
-        if (!ptr) return;
-        if (size >= 65536) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (cached_bytes_ + size <= kMaxCachedBytes) {
-                bins_[size].push_back(ptr);
-                cached_bytes_ += size;
-                return;
-            }
-        }
-        std::free(ptr);
-    }
-
-private:
-    static constexpr size_t kMaxCachedBytes = 1024ULL * 1024 * 1024;
-    std::mutex mutex_;
-    std::unordered_map<size_t, std::vector<void*>> bins_;
-    size_t cached_bytes_ = 0;
-};
 
 struct Segment : public std::enable_shared_from_this<Segment> {
     // Cache Line 0: Read-mostly metadata
@@ -135,7 +61,7 @@ struct Segment : public std::enable_shared_from_this<Segment> {
     ~Segment() {
         if (data && owns_memory) {
             if (from_pool) {
-                GlobalBufferCache::instance().release(data, capacity);
+                BufferPool::instance().release(data, capacity);
             } else {
                 std::free(data);
             }
@@ -156,6 +82,12 @@ using SegmentPtr = std::shared_ptr<Segment>;
 
 struct WriteRequest {
     SegmentPtr segment;
+};
+
+struct ReadViewPin {
+    std::shared_ptr<char[]> ring_buf;
+    SegmentPtr write_seg;
+    size_t max_size = 0;
 };
 
 struct ConveyorImpl {
@@ -193,6 +125,7 @@ struct ConveyorImpl {
 
     alignas(64) std::atomic<off_t> current_file_offset{0};
     alignas(64) std::atomic<off_t> current_read_offset{0};
+    std::atomic<bool> read_buffer_stale{false};
     alignas(64) std::atomic<off_t> logical_append_pos{0};
     std::atomic<off_t> max_written_offset{0};
     alignas(64) std::atomic<uint64_t> write_epoch{0};
@@ -216,6 +149,7 @@ struct ConveyorImpl {
     bool last_pread_short = false; // Guarded by read_mutex
     off_t last_read_end_offset = -1; // Guarded by read_mutex
     size_t sequential_read_hits = 0; // Guarded by read_mutex
+    size_t pinned_read_views = 0;    // Guarded by read_mutex
 
     std::unordered_map<void*, SegmentPtr> active_external_segments;
     std::mutex external_segments_mutex;
@@ -251,7 +185,7 @@ struct ConveyorImpl {
 
         if (init_w_cap > 0 && w_chunk > 0) {
             if (init_w_cap >= 128 * 1024 * 1024 && max_w_cap > init_w_cap && w_chunk >= 1024 * 1024) {
-                GlobalBufferCache::instance().prewarm(max_w_cap, w_chunk, 4096);
+                BufferPool::instance().prewarm(max_w_cap, w_chunk, 4096);
             }
             size_t num_segments = std::min<size_t>(256, std::max<size_t>(1, init_w_cap / w_chunk));
             for (size_t i = 0; i < num_segments; ++i) {
@@ -299,7 +233,7 @@ struct ConveyorImpl {
 
         size_t align_sz = (write_chunk_size >= 4096) ? 4096 : sizeof(void*);
         if (align_sz < sizeof(void*)) align_sz = sizeof(void*);
-        void* raw_ptr = GlobalBufferCache::instance().acquire(write_chunk_size, align_sz);
+        void* raw_ptr = BufferPool::instance().acquire(write_chunk_size, align_sz);
         if (raw_ptr != nullptr) {
             free_segments.enqueue(std::make_shared<Segment>(raw_ptr, write_chunk_size, true, true));
             return true;
@@ -465,10 +399,15 @@ struct ConveyorImpl {
 
                 if (!error_occurred) {
                     stats.bytes_written.fetch_add(bytes_written, std::memory_order_relaxed);
-                    if (base_offset + static_cast<off_t>(bytes_written) >
-                        read_head_in_storage.load(std::memory_order_relaxed)) {
+                    off_t write_end = base_offset + static_cast<off_t>(bytes_written);
+                    off_t storage_head = read_head_in_storage.load(std::memory_order_relaxed);
+                    if (write_end > storage_head) {
                         read_eof_flag.store(false, std::memory_order_release);
                         read_cv_consumer.notify_all();
+                    }
+                    // Mark read_buffer potentially stale if this flushed write overlaps prefetched range
+                    if (read_buffer.capacity > 1 && base_offset < storage_head) {
+                        read_buffer_stale.store(true, std::memory_order_release);
                     }
                 }
 
@@ -596,7 +535,7 @@ struct ConveyorImpl {
                         break;
                     }
                     last_pread_short = false;
-                    if (max_read_capacity > initial_read_capacity) {
+                    if (max_read_capacity > initial_read_capacity && pinned_read_views == 0) {
                         size_t new_cap = read_bdp_kf.observe(
                             static_cast<size_t>(bytes_read), static_cast<double>(lat_us) * 1e-6, t1);
                         if (new_cap > read_buffer.capacity) {
@@ -916,6 +855,19 @@ ssize_t conveyor_read(conveyor_t* conv, void* buf, size_t count) {
     if (!covered_by_snoop) {
         std::unique_lock<std::mutex> read_lock(impl->read_mutex);
 
+        if (impl->read_buffer_stale.exchange(false, std::memory_order_acq_rel)) {
+            impl->read_generation++;
+            impl->pending_skip_bytes = 0;
+            if (impl->pread_in_flight) {
+                impl->read_buffer.reset_buffer();
+            } else {
+                impl->read_buffer.clear();
+            }
+            impl->read_head_in_storage.store(read_start_offset, std::memory_order_relaxed);
+            impl->read_eof_flag.store(false, std::memory_order_release);
+            impl->last_pread_short = false;
+        }
+
         // Adaptive growth for sequential reads or reads larger than current capacity
         if (read_start_offset == impl->last_read_end_offset) {
             impl->sequential_read_hits++;
@@ -923,7 +875,8 @@ ssize_t conveyor_read(conveyor_t* conv, void* buf, size_t count) {
             impl->sequential_read_hits = 0;
         }
 
-        if (impl->max_read_capacity > impl->read_buffer.capacity && !impl->pread_in_flight) {
+        if (impl->max_read_capacity > impl->read_buffer.capacity && !impl->pread_in_flight &&
+            impl->pinned_read_views == 0) {
             if (count > impl->read_buffer.capacity ||
                 (impl->sequential_read_hits >= 2 && impl->read_buffer.available_data() < count &&
                  impl->read_buffer.capacity < 65536)) {
@@ -1244,7 +1197,12 @@ void* conveyor_get_buffer(conveyor_t* conv, size_t* size) {
     if (!conv) return nullptr;
     auto* impl = reinterpret_cast<ConveyorImpl*>(conv);
     SegmentPtr seg;
-    if (impl->free_segments.try_dequeue(seg)) {
+    if (!impl->free_segments.try_dequeue(seg)) {
+        if (impl->allocate_and_enqueue_segment()) {
+            impl->free_segments.try_dequeue(seg);
+        }
+    }
+    if (seg) {
         if (size) *size = seg->capacity;
         seg->reset(0);
         {
@@ -1257,8 +1215,16 @@ void* conveyor_get_buffer(conveyor_t* conv, size_t* size) {
 }
 
 ssize_t conveyor_submit_buffer(conveyor_t* conv, void* buf, size_t size, off_t offset) {
-    if (!conv || !buf) return LIBCONVEYOR_ERROR;
+    if (!conv || !buf) {
+        errno = EINVAL;
+        return LIBCONVEYOR_ERROR;
+    }
     auto* impl = reinterpret_cast<ConveyorImpl*>(conv);
+    int sticky_err = impl->stats.last_error_code.load(std::memory_order_acquire);
+    if (sticky_err != 0) {
+        errno = sticky_err;
+        return LIBCONVEYOR_ERROR;
+    }
     SegmentPtr seg;
     {
         std::lock_guard<std::mutex> lock(impl->external_segments_mutex);
@@ -1315,6 +1281,199 @@ void conveyor_release_buffer(conveyor_t* conv, void* buf) {
         impl->free_segments.enqueue(seg);
         impl->free_segment_cv.notify_one();
     }
+}
+
+ssize_t conveyor_read_peek(conveyor_t* conv, size_t max_bytes, conveyor_read_view_t* view) {
+    if (!conv || !view) {
+        errno = EINVAL;
+        return LIBCONVEYOR_ERROR;
+    }
+    view->data = nullptr;
+    view->size = 0;
+    view->_pin = nullptr;
+
+    auto* impl = reinterpret_cast<ConveyorImpl*>(conv);
+    if ((impl->flags & O_ACCMODE) == O_WRONLY) {
+        errno = EBADF;
+        return LIBCONVEYOR_ERROR;
+    }
+    int sticky_err = impl->stats.last_error_code.load(std::memory_order_acquire);
+    if (sticky_err != 0) {
+        errno = sticky_err;
+        return LIBCONVEYOR_ERROR;
+    }
+    if (max_bytes == 0) return 0;
+    if (impl->read_buffer.capacity <= 1) {
+        errno = EINVAL;
+        return LIBCONVEYOR_ERROR;
+    }
+
+    const off_t read_start_offset = impl->current_read_offset.load(std::memory_order_relaxed);
+    size_t clamp_limit = max_bytes;
+
+    // 1. Zero-copy snoop into pending write segments if any exist
+    if (impl->pending_segments_count.load(std::memory_order_acquire) > 0) {
+        std::lock_guard<std::mutex> lock(impl->rotation_mutex);
+        // Check in reverse chronological order so the most recent write wins
+        for (auto it = impl->pending_segments.rbegin(); it != impl->pending_segments.rend(); ++it) {
+            const auto& seg = *it;
+            if (!seg || !seg->data) continue;
+            off_t seg_start = seg->file_offset.load(std::memory_order_relaxed);
+            size_t seg_len = seg->is_sealed.load(std::memory_order_acquire)
+                                 ? seg->sealed_size.load(std::memory_order_acquire)
+                                 : seg->committed_bytes.load(std::memory_order_acquire);
+            if (seg_len == 0) continue;
+            off_t seg_end = seg_start + static_cast<off_t>(seg_len);
+
+            if (read_start_offset >= seg_start && read_start_offset < seg_end) {
+                if (seg->is_sealed.load(std::memory_order_acquire)) {
+                    while (seg->committed_bytes.load(std::memory_order_acquire) < seg_len) {
+                        std::this_thread::yield();
+                    }
+                }
+                size_t src_off = static_cast<size_t>(read_start_offset - seg_start);
+                size_t avail = std::min(clamp_limit, static_cast<size_t>(seg_end - read_start_offset));
+                auto* pin = new ReadViewPin();
+                pin->write_seg = seg;
+                pin->max_size = avail;
+                view->data = static_cast<const char*>(seg->data) + src_off;
+                view->size = avail;
+                view->_pin = pin;
+                return static_cast<ssize_t>(avail);
+            }
+            if (seg_start > read_start_offset) {
+                size_t dist = static_cast<size_t>(seg_start - read_start_offset);
+                if (dist < clamp_limit) {
+                    clamp_limit = dist;
+                }
+            }
+        }
+    }
+
+    // 2. Zero-copy pinned view into prefetched RingBuffer (contiguous up to ring wrap boundary)
+    std::unique_lock<std::mutex> read_lock(impl->read_mutex);
+
+    if (impl->read_buffer_stale.exchange(false, std::memory_order_acq_rel)) {
+        impl->read_generation++;
+        impl->pending_skip_bytes = 0;
+        if (impl->pread_in_flight) {
+            impl->read_buffer.reset_buffer();
+        } else {
+            impl->read_buffer.clear();
+        }
+        impl->read_head_in_storage.store(read_start_offset, std::memory_order_relaxed);
+        impl->read_eof_flag.store(false, std::memory_order_release);
+        impl->last_pread_short = false;
+    }
+
+    if (read_start_offset == impl->last_read_end_offset) {
+        impl->sequential_read_hits++;
+    } else {
+        impl->sequential_read_hits = 0;
+    }
+
+    while (impl->read_buffer.empty() &&
+           !impl->read_worker_stop_flag.load(std::memory_order_relaxed)) {
+        int err = impl->stats.last_error_code.load(std::memory_order_acquire);
+        if (err != 0) {
+            errno = err;
+            return LIBCONVEYOR_ERROR;
+        }
+        if (impl->read_eof_flag.load(std::memory_order_acquire)) {
+            return 0;
+        }
+        impl->last_pread_short = false;
+        impl->triggerReadTaskLocked();
+        impl->read_cv_consumer.wait(read_lock, [&]() {
+            return impl->read_buffer.available_data() > 0 ||
+                   impl->read_worker_stop_flag.load(std::memory_order_relaxed) ||
+                   impl->read_eof_flag.load(std::memory_order_acquire) ||
+                   impl->stats.last_error_code.load(std::memory_order_acquire) != 0;
+        });
+        err = impl->stats.last_error_code.load(std::memory_order_acquire);
+        if (err != 0) {
+            errno = err;
+            return LIBCONVEYOR_ERROR;
+        }
+    }
+
+    if (impl->read_buffer.empty()) {
+        return 0;
+    }
+
+    size_t contig = std::min(clamp_limit, impl->read_buffer.contiguous_readable_bytes());
+    auto* pin = new ReadViewPin();
+    pin->ring_buf = impl->read_buffer.buffer;
+    pin->max_size = contig;
+    impl->pinned_read_views++;
+
+    view->data = impl->read_buffer.buffer.get() + impl->read_buffer.tail;
+    view->size = contig;
+    view->_pin = pin;
+    return static_cast<ssize_t>(contig);
+}
+
+int conveyor_read_consume(conveyor_t* conv, conveyor_read_view_t* view, size_t bytes_consumed) {
+    if (!conv || !view) {
+        errno = EINVAL;
+        return LIBCONVEYOR_ERROR;
+    }
+    auto* impl = reinterpret_cast<ConveyorImpl*>(conv);
+    std::unique_ptr<ReadViewPin> pin(static_cast<ReadViewPin*>(view->_pin));
+    view->_pin = nullptr;
+    view->data = nullptr;
+    view->size = 0;
+
+    if (!pin) return 0;
+
+    if (bytes_consumed > pin->max_size) {
+        bytes_consumed = pin->max_size;
+    }
+
+    const off_t read_start_offset = impl->current_read_offset.load(std::memory_order_relaxed);
+
+    if (pin->ring_buf) {
+        std::lock_guard<std::mutex> read_lock(impl->read_mutex);
+        if (impl->pinned_read_views > 0) {
+            impl->pinned_read_views--;
+        }
+        if (bytes_consumed > 0 && impl->read_buffer.buffer.get() == pin->ring_buf.get()) {
+            impl->read_buffer.read(nullptr, bytes_consumed);
+            impl->last_read_end_offset = read_start_offset + static_cast<off_t>(bytes_consumed);
+            if (!impl->read_eof_flag.load(std::memory_order_relaxed) &&
+                !impl->last_pread_short &&
+                impl->read_buffer.available_data() <= impl->read_buffer.capacity / 2) {
+                impl->triggerReadTaskLocked();
+            }
+        }
+    } else if (pin->write_seg && bytes_consumed > 0) {
+        std::lock_guard<std::mutex> read_lock(impl->read_mutex);
+        off_t new_read_end = read_start_offset + static_cast<off_t>(bytes_consumed);
+        if (!impl->read_buffer.empty()) {
+            impl->read_buffer.read(nullptr, bytes_consumed);
+        }
+        if (impl->read_buffer.empty() &&
+            new_read_end > impl->read_head_in_storage.load(std::memory_order_relaxed)) {
+            impl->read_generation++;
+            impl->pending_skip_bytes = 0;
+            if (impl->pread_in_flight) {
+                impl->read_buffer.reset_buffer();
+            } else {
+                impl->read_buffer.clear();
+            }
+            impl->read_head_in_storage.store(new_read_end, std::memory_order_relaxed);
+            impl->last_read_end_offset = new_read_end;
+        }
+    }
+
+    if (bytes_consumed > 0) {
+        off_t new_off = impl->current_read_offset.fetch_add(static_cast<off_t>(bytes_consumed),
+                                                            std::memory_order_relaxed) +
+                        static_cast<off_t>(bytes_consumed);
+        impl->current_file_offset.store(new_off, std::memory_order_relaxed);
+    }
+
+    return 0;
 }
 
 } // extern "C"

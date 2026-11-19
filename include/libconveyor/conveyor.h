@@ -1,8 +1,7 @@
 #ifndef LIBCONVEYOR_CONVEYOR_H
 #define LIBCONVEYOR_CONVEYOR_H
 
-#include <functional> // For std::function
-#include <cstddef>    // For size_t
+#include <stddef.h>   // For size_t
 
 // MSVC specific definitions for ssize_t and off_t if they are not defined by other headers
 #if defined(_MSC_VER)
@@ -88,6 +87,25 @@ ssize_t conveyor_submit_buffer(conveyor_t* conv, void* buf, size_t size, off_t f
 // Releases a buffer back to the pool without submitting it.
 void conveyor_release_buffer(conveyor_t* conv, void* buf);
 
+// --- Zero-Copy Pinned Read View API ---
+// Represents a contiguous, pinned slice of prefetched data (up to the current
+// buffer/segment boundary, like Rust's BufRead::fill_buf).
+// The caller MUST call conveyor_read_consume(conv, &view, bytes_consumed)
+// (even with bytes_consumed == 0) to unpin the underlying buffer.
+typedef struct {
+    const void* data;
+    size_t size;
+    void* _pin; // Opaque internal pin handle (do not modify)
+} conveyor_read_view_t;
+
+// Peeks up to max_bytes of contiguous prefetched data without copying.
+// Returns bytes available (> 0), 0 on EOF, or LIBCONVEYOR_ERROR (-1) on error.
+ssize_t conveyor_read_peek(conveyor_t* conv, size_t max_bytes, conveyor_read_view_t* view);
+
+// Advances the read cursor by bytes_consumed (<= view->size) and releases the pin.
+// Returns 0 on success or LIBCONVEYOR_ERROR (-1) on error.
+int conveyor_read_consume(conveyor_t* conv, conveyor_read_view_t* view, size_t bytes_consumed);
+
 
 // Destroys the conveyor, flushing any remaining data in the write buffer
 void conveyor_destroy(conveyor_t* conv);
@@ -113,10 +131,10 @@ int conveyor_get_last_error(conveyor_t* conv);
 // Clears any sticky error code in the conveyor.
 int conveyor_clear_error(conveyor_t* conv);
 
+#ifdef __cplusplus
 } // End extern "C" block
 
 // C++-only declarations
-#ifdef __cplusplus
 namespace libconveyor {
     struct RingBuffer; // Forward declaration
 }

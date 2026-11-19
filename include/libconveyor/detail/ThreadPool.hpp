@@ -25,8 +25,6 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> pimpl_;
-    static std::weak_ptr<ThreadPool> shared_instance;
-    static std::mutex instance_mutex;
 };
 
 } // namespace libconveyor

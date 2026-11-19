@@ -11,6 +11,7 @@
 #include <thread>
 #include <map>
 #include <mutex>
+#include <atomic>
 #include <cstring>
 #include <cstdarg>
 
@@ -31,13 +32,13 @@ void daemon_log(const char* fmt, ...) {
 
 struct Worker {
     conveyor_t* conv;
-    int system_fd;
+    std::atomic<int> system_fd{-1};
     std::string path;
     ShmHeader* shm_header;
     char* shm_data;
     size_t shm_total_size;
     std::thread thread;
-    bool stop = false;
+    std::atomic<bool> stop{false};
 };
 
 std::map<std::string, std::unique_ptr<Worker>> g_workers;
@@ -46,36 +47,32 @@ std::mutex g_workers_mutex;
 // --- DAEMON-SIDE STORAGE CALLBACKS ---
 extern "C" {
     ssize_t daemon_storage_pwrite(storage_handle_t h, const void* buf, size_t count, off_t offset) {
-        int fd = *(int*)h;
+        int fd = static_cast<std::atomic<int>*>(h)->load(std::memory_order_acquire);
         ssize_t ret = pwrite(fd, buf, count, offset);
         if (ret < 0) daemon_log("daemon: pwrite failed fd=%d error=%d\n", fd, errno);
         return ret;
     }
     ssize_t daemon_storage_pread(storage_handle_t h, void* buf, size_t count, off_t offset) {
-        int fd = *(int*)h;
+        int fd = static_cast<std::atomic<int>*>(h)->load(std::memory_order_acquire);
         return pread(fd, buf, count, offset);
     }
     off_t daemon_storage_lseek(storage_handle_t h, off_t offset, int whence) {
-        int fd = *(int*)h;
+        int fd = static_cast<std::atomic<int>*>(h)->load(std::memory_order_acquire);
         return lseek(fd, offset, whence);
     }
 }
 
 void daemon_worker_loop(Worker* w) {
     daemon_log("daemon: worker loop starting for %s\n", w->path.c_str());
-    while (!w->stop) {
+    while (!w->stop.load(std::memory_order_acquire)) {
         pthread_mutex_lock(&w->shm_header->mutex);
-        while (w->shm_header->size == 0 && !w->stop) {
+        while (w->shm_header->size == 0 && !w->stop.load(std::memory_order_acquire)) {
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_sec += 1;
-            int ret = pthread_cond_timedwait(&w->shm_header->cond_consumer, &w->shm_header->mutex, &ts);
-            if (ret == ETIMEDOUT) {
-                // Periodically log to confirm the worker is alive
-            }
-            msync(w->shm_header, w->shm_total_size, MS_SYNC);
+            pthread_cond_timedwait(&w->shm_header->cond_consumer, &w->shm_header->mutex, &ts);
         }
-        if (w->stop) { pthread_mutex_unlock(&w->shm_header->mutex); break; }
+        if (w->stop.load(std::memory_order_acquire)) { pthread_mutex_unlock(&w->shm_header->mutex); break; }
         if (w->shm_header->size == 0) { pthread_mutex_unlock(&w->shm_header->mutex); continue; }
 
         size_t count = w->shm_header->size;
@@ -137,7 +134,12 @@ int main() {
         msg.msg_controllen = sizeof(control_un.control);
         
         ssize_t n = recvmsg(client_fd, &msg, 0);
-        if (n <= 0) { daemon_log("daemon: recvmsg failed n=%zd\n", n); close(client_fd); continue; }
+        if (n < static_cast<ssize_t>(sizeof(cmd))) {
+            daemon_log("daemon: recvmsg failed/short n=%zd\n", n);
+            close(client_fd);
+            continue;
+        }
+        cmd.path[sizeof(cmd.path) - 1] = '\0';
         
         struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
         int passed_fd = -1;
@@ -157,18 +159,37 @@ int main() {
             if (g_workers.count(path)) {
                 daemon_log("daemon: re-mapping existing worker for %s\n", path.c_str());
                 if (passed_fd >= 0) {
-                    close(g_workers[path]->system_fd);
-                    g_workers[path]->system_fd = passed_fd;
+                    conveyor_flush(g_workers[path]->conv);
+                    int old_fd = g_workers[path]->system_fd.exchange(passed_fd, std::memory_order_acq_rel);
+                    if (old_fd >= 0) close(old_fd);
                 }
                 resp.status = 0;
                 strncpy(resp.shm_name, shm_name.c_str(), 63);
             } else {
                 daemon_log("daemon: initializing new worker for %s\n", path.c_str());
                 int shm_fd = shm_open(shm_name.c_str(), O_CREAT | O_RDWR, 0666);
+                if (shm_fd < 0) {
+                    resp.status = -errno;
+                    send(client_fd, &resp, sizeof(resp), 0);
+                    close(client_fd);
+                    continue;
+                }
                 size_t full_size = sizeof(ShmHeader) + cmd.buffer_size;
-                ftruncate(shm_fd, full_size);
-                void* ptr = mmap(NULL, full_size, PROT_READ | O_RDWR, MAP_SHARED, shm_fd, 0);
+                if (ftruncate(shm_fd, full_size) < 0) {
+                    resp.status = -errno;
+                    close(shm_fd);
+                    send(client_fd, &resp, sizeof(resp), 0);
+                    close(client_fd);
+                    continue;
+                }
+                void* ptr = mmap(NULL, full_size, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
                 close(shm_fd);
+                if (ptr == MAP_FAILED) {
+                    resp.status = -errno;
+                    send(client_fd, &resp, sizeof(resp), 0);
+                    close(client_fd);
+                    continue;
+                }
 
                 ShmHeader* header = (ShmHeader*)ptr;
                 memset(header, 0, sizeof(ShmHeader));
@@ -178,15 +199,17 @@ int main() {
                 pthread_mutexattr_init(&m_attr);
                 pthread_mutexattr_setpshared(&m_attr, PTHREAD_PROCESS_SHARED);
                 pthread_mutex_init(&header->mutex, &m_attr);
+                pthread_mutexattr_destroy(&m_attr);
                 
                 pthread_condattr_t c_attr;
                 pthread_condattr_init(&c_attr);
                 pthread_condattr_setpshared(&c_attr, PTHREAD_PROCESS_SHARED);
                 pthread_cond_init(&header->cond_producer, &c_attr);
                 pthread_cond_init(&header->cond_consumer, &c_attr);
+                pthread_condattr_destroy(&c_attr);
                 
                 auto w = std::make_unique<Worker>();
-                w->system_fd = passed_fd;
+                w->system_fd.store(passed_fd, std::memory_order_release);
                 w->path = path;
                 w->shm_header = header;
                 w->shm_data = (char*)ptr + sizeof(ShmHeader);
@@ -212,13 +235,14 @@ int main() {
             if (g_workers.count(path)) {
                 daemon_log("daemon: teardown for %s\n", path.c_str());
                 auto& w = g_workers[path];
-                w->stop = true;
+                w->stop.store(true, std::memory_order_release);
                 pthread_cond_broadcast(&w->shm_header->cond_consumer);
                 if (w->thread.joinable()) w->thread.join();
                 conveyor_destroy(w->conv);
                 munmap(w->shm_header, w->shm_total_size);
                 shm_unlink((CONVEYOR_SHM_PREFIX + std::to_string(std::hash<std::string>{}(path))).c_str());
-                close(w->system_fd);
+                int old_fd = w->system_fd.exchange(-1, std::memory_order_acq_rel);
+                if (old_fd >= 0) close(old_fd);
                 g_workers.erase(path);
             }
             resp.status = 0;

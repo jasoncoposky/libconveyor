@@ -1,13 +1,11 @@
 #ifndef LIBCONVEYOR_DETAIL_RING_BUFFER_H
 #define LIBCONVEYOR_DETAIL_RING_BUFFER_H
 
+#include "libconveyor/detail/buffer_pool.hpp"
 #include <memory>
 #include <cstddef> // For size_t
 #include <algorithm> // For std::min
 #include <cstring> // For std::memcpy
-#include <mutex>
-#include <unordered_map>
-#include <vector>
 
 namespace libconveyor {
 
@@ -20,43 +18,8 @@ struct RingBuffer {
 
     static std::shared_ptr<char[]> allocate_pooled(size_t cap) {
         size_t actual_cap = cap > 0 ? cap : 1;
-        static std::mutex s_mutex;
-        static std::unordered_map<size_t, std::vector<char*>> s_bins;
-        static size_t s_cached_bytes = 0;
-        constexpr size_t kMaxCached = 256ULL * 1024 * 1024;
-
-        char* raw = nullptr;
-        bool from_cache = false;
-        if (actual_cap >= 65536) {
-            std::lock_guard<std::mutex> lock(s_mutex);
-            auto it = s_bins.find(actual_cap);
-            if (it != s_bins.end() && !it->second.empty()) {
-                raw = it->second.back();
-                it->second.pop_back();
-                s_cached_bytes -= actual_cap;
-                from_cache = true;
-            }
-        }
-        if (!raw) {
-            raw = new char[actual_cap];
-            if (actual_cap >= 4096) {
-                for (size_t off = 0; off < actual_cap; off += 4096) {
-                    raw[off] = 0;
-                }
-            }
-        }
-        return std::shared_ptr<char[]>(raw, [actual_cap](char* p) {
-            if (!p) return;
-            if (actual_cap >= 65536) {
-                std::lock_guard<std::mutex> lock(s_mutex);
-                if (s_cached_bytes + actual_cap <= kMaxCached) {
-                    s_bins[actual_cap].push_back(p);
-                    s_cached_bytes += actual_cap;
-                    return;
-                }
-            }
-            delete[] p;
-        });
+        size_t align_sz = (actual_cap >= 4096) ? 4096 : sizeof(void*);
+        return BufferPool::instance().acquire_shared(actual_cap, align_sz);
     }
 
     explicit RingBuffer(size_t cap)
@@ -107,6 +70,10 @@ struct RingBuffer {
 
     size_t contiguous_writable_bytes() const {
         return std::min(capacity - size, capacity - head);
+    }
+
+    size_t contiguous_readable_bytes() const {
+        return std::min(size, capacity - tail);
     }
 
     void commit_write(size_t bytes_written) {

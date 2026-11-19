@@ -9,13 +9,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(FetchContent)
 FetchContent_Declare(
-  citor
-  GIT_REPOSITORY https://github.com/Lallapallooza/citor.git
-  GIT_TAG        main
-)
-FetchContent_MakeAvailable(citor)
-
-FetchContent_Declare(
   concurrentqueue
   GIT_REPOSITORY https://github.com/cameron314/concurrentqueue.git
   GIT_TAG        master
@@ -35,15 +28,13 @@ add_library(conveyor STATIC
     src/conveyor.cpp
     src/ThreadPool.cpp
 )
-set_target_properties(conveyor PROPERTIES CMAKE_POSITION_INDEPENDENT_CODE ON)
+set_target_properties(conveyor PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # Specify include directories
 target_include_directories(conveyor PUBLIC
     $<INSTALL_INTERFACE:include>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${concurrentqueue_SOURCE_DIR}>
-    $<BUILD_INTERFACE:${citor_SOURCE_DIR}/single_include>
-    $<BUILD_INTERFACE:${citor_SOURCE_DIR}/include>
 )
 
 # --- Exports ---
@@ -63,8 +54,8 @@ install(TARGETS conveyor
 )
 
 install(DIRECTORY include/libconveyor/
-    DESTINATION include
-    FILES_MATCHING PATTERN "*.h"
+    DESTINATION include/libconveyor
+    FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
 )
 
 # Export package for find_package()

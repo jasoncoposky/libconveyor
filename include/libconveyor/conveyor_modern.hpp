@@ -4,7 +4,9 @@
 #include "libconveyor/conveyor.h"
 #include <array>
 #include <chrono> // std::chrono
+#include <cstdint>
 #include <memory> // std::unique_ptr
+#include <span>   // C++20 std::span
 #include <string>
 #include <system_error> // std::error_code
 #include <type_traits>  // std::enable_if, std::void_t
@@ -67,7 +69,70 @@ struct Config {
   storage_operations_t ops;
   size_t write_capacity = 1024 * 1024;
   size_t read_capacity = 1024 * 1024;
+  size_t max_write_capacity = 0; // 0 => same as write_capacity
+  size_t max_read_capacity = 0;  // 0 => same as read_capacity
+  size_t write_chunk_size = 0;   // 0 => library default
+  size_t read_chunk_size = 0;    // 0 => library default
   int open_flags = O_RDWR;
+};
+
+// --- 3b. RAII Zero-Copy Pinned ReadView ---
+// Holds a refcount/pin on the underlying prefetched buffer until consume()
+// or destruction, returning a contiguous std::span<const uint8_t> up to the
+// current buffer/segment boundary (BufRead::fill_buf semantics).
+class ReadView {
+  conveyor_t *conv_ = nullptr;
+  conveyor_read_view_t view_{nullptr, 0, nullptr};
+  bool active_ = false;
+
+public:
+  ReadView() = default;
+  ReadView(conveyor_t *conv, conveyor_read_view_t view) noexcept
+      : conv_(conv), view_(view), active_(view._pin != nullptr) {}
+
+  ~ReadView() { release(); }
+
+  ReadView(ReadView &&other) noexcept
+      : conv_(other.conv_), view_(other.view_), active_(other.active_) {
+    other.conv_ = nullptr;
+    other.view_ = {nullptr, 0, nullptr};
+    other.active_ = false;
+  }
+
+  ReadView &operator=(ReadView &&other) noexcept {
+    if (this != &other) {
+      release();
+      conv_ = other.conv_;
+      view_ = other.view_;
+      active_ = other.active_;
+      other.conv_ = nullptr;
+      other.view_ = {nullptr, 0, nullptr};
+      other.active_ = false;
+    }
+    return *this;
+  }
+
+  ReadView(const ReadView &) = delete;
+  ReadView &operator=(const ReadView &) = delete;
+
+  std::span<const uint8_t> span() const noexcept {
+    return {static_cast<const uint8_t *>(view_.data), view_.size};
+  }
+  const uint8_t *data() const noexcept {
+    return static_cast<const uint8_t *>(view_.data);
+  }
+  size_t size() const noexcept { return view_.size; }
+  bool empty() const noexcept { return view_.size == 0; }
+  explicit operator bool() const noexcept { return view_.size > 0; }
+
+  void consume(size_t n) noexcept {
+    if (active_ && conv_) {
+      conveyor_read_consume(conv_, &view_, n);
+      active_ = false;
+    }
+  }
+  void consume_all() noexcept { consume(view_.size); }
+  void release() noexcept { consume(0); }
 };
 
 // --- 4. The Modern Conveyor Class ---
@@ -98,9 +163,10 @@ public:
     cfg_c.ops = cfg_v2.ops;
     cfg_c.initial_write_size = cfg_v2.write_capacity;
     cfg_c.initial_read_size = cfg_v2.read_capacity;
-    cfg_c.max_write_size =
-        cfg_v2.write_capacity;                  // For now, initial size is max
-    cfg_c.max_read_size = cfg_v2.read_capacity; // For now, initial size is max
+    cfg_c.max_write_size = cfg_v2.max_write_capacity > 0 ? cfg_v2.max_write_capacity : cfg_v2.write_capacity;
+    cfg_c.max_read_size = cfg_v2.max_read_capacity > 0 ? cfg_v2.max_read_capacity : cfg_v2.read_capacity;
+    cfg_c.write_chunk_size = cfg_v2.write_chunk_size;
+    cfg_c.read_chunk_size = cfg_v2.read_chunk_size;
 
     conveyor_t *raw = conveyor_create(&cfg_c);
     if (!raw) {
@@ -131,9 +197,9 @@ public:
   // --- Modern Read API ---
   // Accepts mutable vector/string/array to fill
   template <typename Container,
-            typename = std::enable_if_t<is_contiguous<Container>::value>>
+            typename = std::enable_if_t<is_contiguous<Container>::value && !std::is_const_v<Container>>>
   Result<size_t> read(Container &buffer) {
-    void *ptr = (void *)std::data(buffer);
+    void *ptr = static_cast<void *>(std::data(buffer));
     size_t len = std::size(buffer) * sizeof(typename Container::value_type);
 
     ssize_t res = conveyor_read(impl_.get(), ptr, len);
@@ -142,6 +208,18 @@ public:
       return std::error_code(errno, std::system_category());
     }
     return static_cast<size_t>(res);
+  }
+
+  // --- Zero-Copy Pinned Read View API ---
+  // Returns an RAII ReadView pinning up to max_bytes of contiguous prefetched data.
+  // An empty ReadView (size() == 0) indicates EOF.
+  Result<ReadView> peek(size_t max_bytes = 256 * 1024) {
+    conveyor_read_view_t raw{nullptr, 0, nullptr};
+    ssize_t res = conveyor_read_peek(impl_.get(), max_bytes, &raw);
+    if (res == LIBCONVEYOR_ERROR) {
+      return std::error_code(errno, std::system_category());
+    }
+    return ReadView(impl_.get(), raw);
   }
 
   // --- Seek ---
