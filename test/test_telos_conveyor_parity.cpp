@@ -338,4 +338,118 @@ TEST(TelosConveyorParity, LinearReadViewUnpinRoundTrip) {
     EXPECT_EQ(unpinned, static_cast<ConveyorPinHandle>(&dummy_pin_storage));
 }
 
+// ---------------------------------------------------------------------------
+// 7. Milestone 9b IR v8 Hub: StorageOps fn_ptr, Telemetry, FlushGate CondVar, Arc Handoff
+// ---------------------------------------------------------------------------
+static_assert(alignof(TelemetryState) == 64, "TelemetryState must be 64-byte cache-line aligned");
+static_assert(sizeof(telos_condvar) == 48, "telos_condvar must match Linux x86-64 pthread_cond_t (48 B)");
+
+struct MockStorageCtx {
+    std::vector<uint8_t> data;
+    size_t write_calls = 0;
+    size_t read_calls = 0;
+};
+
+static int64_t mock_pwrite(StorageHandle h, RawBuf buf, uint64_t count, int64_t offset) {
+    auto* ctx = static_cast<MockStorageCtx*>(h);
+    ++ctx->write_calls;
+    if (offset < 0) return -1;
+    const size_t end = static_cast<size_t>(offset) + static_cast<size_t>(count);
+    if (ctx->data.size() < end) ctx->data.resize(end, 0);
+    std::memcpy(ctx->data.data() + offset, buf, static_cast<size_t>(count));
+    return static_cast<int64_t>(count);
+}
+
+static int64_t mock_pread(StorageHandle h, RawBuf buf, uint64_t count, int64_t offset) {
+    auto* ctx = static_cast<MockStorageCtx*>(h);
+    ++ctx->read_calls;
+    if (offset < 0 || static_cast<size_t>(offset) >= ctx->data.size()) return 0;
+    const size_t avail = ctx->data.size() - static_cast<size_t>(offset);
+    const size_t take = std::min<size_t>(avail, static_cast<size_t>(count));
+    std::memcpy(buf, ctx->data.data() + offset, take);
+    return static_cast<int64_t>(take);
+}
+
+static int64_t mock_lseek(StorageHandle h, int64_t offset, int32_t whence) {
+    auto* ctx = static_cast<MockStorageCtx*>(h);
+    if (whence == 2) return static_cast<int64_t>(ctx->data.size()) + offset;
+    return offset;
+}
+
+TEST(TelosConveyorParity, PipelinePlanAndStorageFnPtrWithTelemetry) {
+    PipelinePlan plan = conveyor_pipeline_plan_config(
+        4ULL * 1024 * 1024, 32ULL * 1024 * 1024,
+        2ULL * 1024 * 1024, 32ULL * 1024 * 1024,
+        0, 0);
+    EXPECT_EQ(plan.write_chunk, 1024ULL * 1024);
+    EXPECT_EQ(plan.write_align, 4096u);
+    EXPECT_EQ(plan.write_bucket, 4); // 1 MiB = 64 KiB << 4
+    EXPECT_EQ(plan.init_read_cap, 16ULL * 1024 * 1024);
+
+    // Null fn_ptr safety (Z3-proved non-null guard before call_indirect)
+    StorageOps null_ops{};
+    TelemetryState tel{};
+    uint8_t scratch[16] = {};
+    IoTimedResult null_res = conveyor_pipeline_exec_write_op(null_ops, nullptr, scratch, 16, 0, &tel);
+    EXPECT_FALSE(null_res.ok);
+    EXPECT_EQ(null_res.bytes, -1);
+
+    // Live C callback dispatch through Telos StorageOps + monotonic clock + Telemetry + Kalman
+    MockStorageCtx ctx;
+    StorageOps ops{mock_pwrite, mock_pread, mock_lseek};
+    const char payload[] = "Telos IR v8 fn_ptr + telemetry!";
+    const uint64_t plen = static_cast<uint64_t>(sizeof(payload));
+
+    IoTimedResult wres = conveyor_pipeline_exec_write_op(
+        ops, &ctx, const_cast<char*>(payload), plen, 0, &tel);
+    EXPECT_TRUE(wres.ok);
+    EXPECT_EQ(wres.bytes, static_cast<int64_t>(plen));
+    EXPECT_EQ(ctx.write_calls, 1u);
+    EXPECT_EQ(conveyor_storage_lseek(ops, &ctx, 0, 2), static_cast<int64_t>(plen));
+
+    KalmanState kf{};
+    kf.min_cap = 65536;
+    kf.max_cap = 16777216;
+    kf.current_bucket = 65536;
+    kf.initialized = true;
+    char read_back[64] = {};
+    ReadOpOutcome rres = conveyor_pipeline_exec_read_op(
+        ops, &ctx, read_back, plen, 0, &tel, &kf, 0.01);
+    EXPECT_TRUE(rres.ok);
+    EXPECT_EQ(rres.bytes_read, static_cast<int64_t>(plen));
+    EXPECT_STREQ(read_back, payload);
+
+    TelemetrySnapshot snap = conveyor_telemetry_snapshot_reset(&tel);
+    EXPECT_EQ(snap.bytes_written, plen);
+    EXPECT_EQ(snap.bytes_read, plen);
+    EXPECT_EQ(snap.last_error_code, 0);
+}
+
+TEST(TelosConveyorParity, PipelineFlushGateCondVarAndArcHandoff) {
+    // 1. Multi-threaded Arc<Mutex<HandoffState>> + Arc<CondVar> handoff in pure Telos
+    EXPECT_EQ(conveyor_pipeline_arc_handoff_selftest(987654321LL), 987654321LL);
+
+    // 2. CondVar + Mutex FlushGate wait_timeout (timeout=false, then signal wake=true)
+    struct alignas(8) TelosMutexFlushGate {
+        uint64_t pthread_mtx[5] = {};
+        FlushGateState state{};
+    };
+    TelosMutexFlushGate gate{};
+    gate.state.pending_requests = 1;
+    gate.state.active_tasks = 1;
+    telos_condvar cv{};
+
+    auto* mtx_opaque = reinterpret_cast<void* const*>(&gate);
+    // Quiet gate -> 5ms timeout returns false
+    EXPECT_FALSE(conveyor_pipeline_flush_gate_wait(mtx_opaque, &cv, 5'000'000LL));
+
+    // Producer thread drains and broadcasts condvar_notify_all
+    std::thread drainer([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        conveyor_pipeline_flush_gate_update(mtx_opaque, &cv, 0, 0, 0, false);
+    });
+    EXPECT_TRUE(conveyor_pipeline_flush_gate_wait(mtx_opaque, &cv, 2'000'000'000LL));
+    drainer.join();
+}
+
 } // namespace

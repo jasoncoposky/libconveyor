@@ -315,6 +315,36 @@ struct WritePipeline {
                 bool error_occurred = false;
                 off_t base_offset = seg->file_offset.load(std::memory_order_relaxed);
 
+                size_t total_lat_us = 0;
+#ifdef LIBCONVEYOR_USE_TELOS
+                StorageOps t_ops{};
+                t_ops.pwrite_fn = reinterpret_cast<decltype(StorageOps::pwrite_fn)>(ops.pwrite);
+                t_ops.pread_fn = reinterpret_cast<decltype(StorageOps::pread_fn)>(ops.pread);
+                t_ops.lseek_fn = reinterpret_cast<decltype(StorageOps::lseek_fn)>(ops.lseek);
+                while (bytes_written < bytes_to_write) {
+                    IoTimedResult ior = conveyor_storage_pwrite_timed(
+                        t_ops,
+                        static_cast<StorageHandle>(handle),
+                        const_cast<void*>(static_cast<const void*>(
+                            static_cast<const char*>(seg->data) + bytes_written)),
+                        static_cast<uint64_t>(bytes_to_write - bytes_written),
+                        static_cast<int64_t>(base_offset + static_cast<off_t>(bytes_written)));
+                    total_lat_us += static_cast<size_t>(ior.latency_us);
+                    if (ior.bytes > 0) {
+                        bytes_written += static_cast<size_t>(ior.bytes);
+                    } else if (ior.bytes == 0) {
+                        telemetry->set_error(EIO);
+                        error_occurred = true;
+                        break;
+                    } else {
+                        if (errno == EINTR) continue;
+                        telemetry->set_error(errno);
+                        error_occurred = true;
+                        break;
+                    }
+                }
+                telemetry->record_write_op(bytes_written, total_lat_us, !error_occurred);
+#else
                 auto t0 = std::chrono::steady_clock::now();
                 while (bytes_written < bytes_to_write) {
                     ssize_t ret = ops.pwrite(handle,
@@ -335,9 +365,10 @@ struct WritePipeline {
                     }
                 }
                 auto t1 = std::chrono::steady_clock::now();
-                auto lat_us = static_cast<size_t>(
+                total_lat_us = static_cast<size_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
-                telemetry->record_write_op(bytes_written, lat_us, !error_occurred);
+                telemetry->record_write_op(bytes_written, total_lat_us, !error_occurred);
+#endif
 
                 if (!error_occurred && read_pipe) {
                     off_t write_end = base_offset + static_cast<off_t>(bytes_written);

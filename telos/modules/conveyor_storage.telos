@@ -1,0 +1,86 @@
+(module "conveyor_storage"
+  (ir_version 8)
+
+  ; C-ABI compatible storage vtable matching storage_operations_t in conveyor.h
+  (struct "StorageOps" (vis public)
+    (field pwrite_fn (fn_ptr (params (handle "StorageHandle") (handle "RawBuf") u64 i64) (ret i64) (effects ffi read_mem)))
+    (field pread_fn  (fn_ptr (params (handle "StorageHandle") (handle "RawBuf") u64 i64) (ret i64) (effects ffi write_mem)))
+    (field lseek_fn  (fn_ptr (params (handle "StorageHandle") i64 i32) (ret i64) (effects ffi))))
+
+  (struct "IoTimedResult" (vis public)
+    (field bytes i64)
+    (field latency_us u64)
+    (field ok bool))
+
+  (fn "fn:compute_elapsed_us" (name "conveyor_storage_elapsed_us") (vis private)
+    (params (t0_ns i64) (t1_ns i64))
+    (ret u64)
+    (effects pure)
+    (requires
+      (gte (var t0_ns) (i64 0))
+      (gte (var t1_ns) (i64 0)))
+    (body
+      (if (lte (var t1_ns) (var t0_ns))
+        (then (ret (u64 0)))
+        (else
+          (let dt i64 (sub (var t1_ns) (var t0_ns)))
+          (ret (cast u64 (div (var dt) (i64 1000))))))))
+
+  (fn "fn:pwrite_timed" (name "conveyor_storage_pwrite_timed") (export_c true) (vis public)
+    (params (ops (struct "StorageOps"))
+            (h (handle "StorageHandle"))
+            (buf (handle "RawBuf"))
+            (count u64)
+            (offset i64))
+    (ret (struct "IoTimedResult"))
+    (effects ffi read_mem io)
+    (body
+      (let pwr (fn_ptr (params (handle "StorageHandle") (handle "RawBuf") u64 i64) (ret i64) (effects ffi read_mem))
+           (field (var ops) pwrite_fn))
+      (if (fn_ptr_is_null (var pwr))
+        (then (ret (struct_init "IoTimedResult" (i64 -1) (u64 0) (bool false))))
+        (else
+          (let t0 i64 (clock_monotonic_ns))
+          (let n i64 (call_indirect (var pwr) (var h) (var buf) (var count) (var offset)))
+          (let t1 i64 (clock_monotonic_ns))
+          (let lat_us u64 (call "fn:compute_elapsed_us" (var t0) (var t1)))
+          (ret (struct_init "IoTimedResult" (var n) (var lat_us) (gt (var n) (i64 0))))))))
+
+  (fn "fn:pread_timed" (name "conveyor_storage_pread_timed") (export_c true) (vis public)
+    (params (ops (struct "StorageOps"))
+            (h (handle "StorageHandle"))
+            (buf (handle "RawBuf"))
+            (count u64)
+            (offset i64))
+    (ret (struct "IoTimedResult"))
+    (effects ffi write_mem io)
+    (body
+      (let prd (fn_ptr (params (handle "StorageHandle") (handle "RawBuf") u64 i64) (ret i64) (effects ffi write_mem))
+           (field (var ops) pread_fn))
+      (if (fn_ptr_is_null (var prd))
+        (then (ret (struct_init "IoTimedResult" (i64 -1) (u64 0) (bool false))))
+        (else
+          (let t0 i64 (clock_monotonic_ns))
+          (let n i64 (call_indirect (var prd) (var h) (var buf) (var count) (var offset)))
+          (let t1 i64 (clock_monotonic_ns))
+          (let lat_us u64 (call "fn:compute_elapsed_us" (var t0) (var t1)))
+          (ret (struct_init "IoTimedResult" (var n) (var lat_us) (gte (var n) (i64 0))))))))
+
+  (fn "fn:lseek_checked" (name "conveyor_storage_lseek") (export_c true) (vis public)
+    (params (ops (struct "StorageOps"))
+            (h (handle "StorageHandle"))
+            (offset i64)
+            (whence i32))
+    (ret i64)
+    (effects ffi)
+    (body
+      (let lsk (fn_ptr (params (handle "StorageHandle") i64 i32) (ret i64) (effects ffi))
+           (field (var ops) lseek_fn))
+      (if (fn_ptr_is_null (var lsk))
+        (then (ret (i64 0)))
+        (else
+          (let pos i64 (call_indirect (var lsk) (var h) (var offset) (var whence)))
+          (if (lt (var pos) (i64 0))
+            (then (ret (i64 0)))
+            (else (ret (var pos))))))))
+)

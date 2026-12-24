@@ -86,6 +86,21 @@ extern "C" {
 conveyor_t* conveyor_create(const conveyor_config_t* cfg) {
     if (!cfg) return nullptr;
 
+#ifdef LIBCONVEYOR_USE_TELOS
+    PipelinePlan plan = conveyor_pipeline_plan_config(
+        static_cast<uint64_t>(cfg->initial_write_size),
+        static_cast<uint64_t>(cfg->max_write_size),
+        static_cast<uint64_t>(cfg->initial_read_size),
+        static_cast<uint64_t>(cfg->max_read_size),
+        static_cast<uint64_t>(cfg->write_chunk_size),
+        static_cast<uint64_t>(cfg->read_chunk_size));
+    size_t init_w = static_cast<size_t>(plan.init_write_cap);
+    size_t max_w = static_cast<size_t>(plan.max_write_cap);
+    size_t init_r = static_cast<size_t>(plan.init_read_cap);
+    size_t max_r = static_cast<size_t>(plan.max_read_cap);
+    size_t w_chunk = static_cast<size_t>(plan.write_chunk);
+    size_t r_chunk = static_cast<size_t>(plan.read_chunk);
+#else
     size_t init_w = cfg->initial_write_size;
     size_t max_w = (cfg->max_write_size >= init_w) ? cfg->max_write_size : init_w;
     size_t init_r = cfg->initial_read_size;
@@ -108,6 +123,7 @@ conveyor_t* conveyor_create(const conveyor_config_t* cfg) {
         default_r_chunk = (init_r >= 2 * 1024 * 1024) ? (init_r / 2) : init_r;
     }
     size_t r_chunk = (cfg->read_chunk_size > 0) ? cfg->read_chunk_size : default_r_chunk;
+#endif
 
     auto* impl = new ConveyorImpl(init_w, max_w, init_r, max_r, w_chunk, r_chunk);
     impl->handle = cfg->handle;
@@ -447,7 +463,7 @@ ssize_t conveyor_read(conveyor_t* conv, void* buf, size_t count) {
                         static_cast<const uint8_t*>(seg->data),
                         static_cast<int64_t>(seg_len)
                     };
-                    int64_t end_off = conveyor_snoop_copy(
+                    int64_t end_off = conveyor_pipeline_snoop_copy(
                         dst_sl,
                         seg_sl,
                         static_cast<int64_t>(read_start_offset),

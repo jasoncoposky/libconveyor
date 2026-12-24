@@ -1,0 +1,286 @@
+(module "conveyor_pipeline"
+  (ir_version 8)
+
+  (import "conveyor_ring")
+  (import "conveyor_kalman")
+  (import "conveyor_segment")
+  (import "conveyor_pool")
+  (import "conveyor_storage")
+  (import "conveyor_telemetry")
+
+  (struct "PipelinePlan" (vis public)
+    (field init_write_cap u64)
+    (field max_write_cap u64)
+    (field init_read_cap u64)
+    (field max_read_cap u64)
+    (field write_chunk u64)
+    (field read_chunk u64)
+    (field write_align u64)
+    (field write_bucket i32))
+
+  (struct "ReadOpOutcome" (vis public)
+    (field bytes_read i64)
+    (field latency_us u64)
+    (field next_target_cap i64)
+    (field ok bool))
+
+  (struct "FlushGateState" (vis public)
+    (field unqueued_sealed i32)
+    (field pending_requests i32)
+    (field active_tasks i32)
+    (field stopped bool))
+
+  (struct "HandoffState" (vis private)
+    (field ready bool)
+    (field payload i64))
+
+  ; Verified configuration planner unifying conveyor_pool bucket/alignment calculations
+  (fn "fn:plan_config" (name "conveyor_pipeline_plan_config") (export_c true) (vis public)
+    (params (init_w u64) (max_w u64) (init_r u64) (max_r u64) (req_w_chunk u64) (req_r_chunk u64))
+    (ret (struct "PipelinePlan"))
+    (effects pure)
+    (body
+      (let eff_max_w u64 (var max_w))
+      (if (lt (var eff_max_w) (var init_w))
+        (then (set eff_max_w (var init_w)))
+        (else))
+      (let eff_max_r u64 (var max_r))
+      (if (lt (var eff_max_r) (var init_r))
+        (then (set eff_max_r (var init_r)))
+        (else))
+      (let eff_init_r u64 (var init_r))
+      (if (and (gte (var eff_init_r) (u64 1048576)) (gt (var eff_max_r) (var eff_init_r)))
+        (then
+          (if (lt (var eff_max_r) (u64 16777216))
+            (then (set eff_init_r (var eff_max_r)))
+            (else (set eff_init_r (u64 16777216)))))
+        (else))
+      (let def_w_chunk u64 (u64 33554432))
+      (if (and (gt (var init_w) (u64 0)) (lt (var init_w) (var def_w_chunk)))
+        (then
+          (if (gte (var init_w) (u64 65536))
+            (then (set def_w_chunk (div (var init_w) (u64 4))))
+            (else (set def_w_chunk (var init_w)))))
+        (else))
+      (let w_chunk u64 (var def_w_chunk))
+      (if (gt (var req_w_chunk) (u64 0))
+        (then (set w_chunk (var req_w_chunk)))
+        (else))
+      (if (and (gt (var eff_max_w) (u64 0)) (gt (var w_chunk) (var eff_max_w)))
+        (then (set w_chunk (var eff_max_w)))
+        (else))
+      (let def_r_chunk u64 (u64 33554432))
+      (if (and (gt (var eff_init_r) (u64 0)) (lt (var eff_init_r) (var def_r_chunk)))
+        (then
+          (if (gte (var eff_init_r) (u64 2097152))
+            (then (set def_r_chunk (div (var eff_init_r) (u64 2))))
+            (else (set def_r_chunk (var eff_init_r)))))
+        (else))
+      (let r_chunk u64 (var def_r_chunk))
+      (if (gt (var req_r_chunk) (u64 0))
+        (then (set r_chunk (var req_r_chunk)))
+        (else))
+      (let align_sz u64 (call "conveyor_pool::fn:pool_slab_align" (var w_chunk)))
+      (let bucket i32 (call "conveyor_pool::fn:pool_bucket_index" (var w_chunk)))
+      (ret (struct_init "PipelinePlan"
+             (var init_w) (var eff_max_w) (var eff_init_r) (var eff_max_r)
+             (var w_chunk) (var r_chunk) (var align_sz) (var bucket)))))
+
+  ; Verified write-pipeline I/O step: fn_ptr pwrite + monotonic latency + atomic telemetry
+  (fn "fn:exec_write_op" (name "conveyor_pipeline_exec_write_op") (export_c true) (vis public)
+    (params (ops (struct "conveyor_storage::StorageOps"))
+            (h (handle "StorageHandle"))
+            (buf (handle "RawBuf"))
+            (count u64)
+            (offset i64)
+            (tel (ref (struct "conveyor_telemetry::TelemetryState"))))
+    (ret (struct "conveyor_storage::IoTimedResult"))
+    (effects ffi read_mem write_mem lock io)
+    (body
+      (let res (struct "conveyor_storage::IoTimedResult")
+           (call "conveyor_storage::fn:pwrite_timed" (var ops) (var h) (var buf) (var count) (var offset)))
+      (if (field (var res) ok)
+        (then
+          (let b u64 (cast u64 (field (var res) bytes)))
+          (expr (call "conveyor_telemetry::fn:record_write" (var tel) (var b) (field (var res) latency_us) (bool true))))
+        (else
+          (expr (call "conveyor_telemetry::fn:record_write" (var tel) (u64 0) (field (var res) latency_us) (bool false)))))
+      (ret (var res))))
+
+  ; Verified read-pipeline I/O step: fn_ptr pread + monotonic latency + telemetry + Kalman BDP
+  (fn "fn:exec_read_op" (name "conveyor_pipeline_exec_read_op") (export_c true) (vis public)
+    (params (ops (struct "conveyor_storage::StorageOps"))
+            (h (handle "StorageHandle"))
+            (buf (handle "RawBuf"))
+            (count u64)
+            (offset i64)
+            (tel (ref (struct "conveyor_telemetry::TelemetryState")))
+            (kf (mut_ref (struct "conveyor_kalman::KalmanState")))
+            (dt_sec f64))
+    (ret (struct "ReadOpOutcome"))
+    (effects ffi read_mem write_mem lock io)
+    (requires
+      (and (gte (field (var kf) accum_bytes) (i64 0))
+      (and (lte (field (var kf) accum_bytes) (i64 1099511627776))
+      (and (gt (field (var kf) min_cap) (i64 0))
+      (and (lte (field (var kf) min_cap) (field (var kf) max_cap))
+           (lte (field (var kf) max_cap) (i64 2305843009213693952)))))))
+    (body
+      (let res (struct "conveyor_storage::IoTimedResult")
+           (call "conveyor_storage::fn:pread_timed" (var ops) (var h) (var buf) (var count) (var offset)))
+      (let n i64 (field (var res) bytes))
+      (let lat_us u64 (field (var res) latency_us))
+      (let next_cap i64 (i64 0))
+      (if (gt (var n) (i64 0))
+        (then
+          (expr (call "conveyor_telemetry::fn:record_read" (var tel) (cast u64 (var n)) (var lat_us)))
+          (if (and (lte (var n) (i64 1099511627776)) (gt (var dt_sec) (f64 0.0)))
+            (then
+              (let lat_sec f64 (mul (cast f64 (var lat_us)) (f64 0.000001)))
+              (set next_cap (call "conveyor_kalman::fn:kalman_observe" (var kf) (var n) (var lat_sec) (var dt_sec))))
+            (else)))
+        (else
+          (expr (call "conveyor_telemetry::fn:record_read" (var tel) (u64 0) (var lat_us)))))
+      (ret (struct_init "ReadOpOutcome" (var n) (var lat_us) (var next_cap) (field (var res) ok)))))
+
+  ; Verified write-ahead snoop coordinator delegating into conveyor_segment
+  (fn "fn:snoop_segment_copy" (name "conveyor_pipeline_snoop_copy") (export_c true) (vis public)
+    (params (dst (mut_slice u8))
+            (seg (slice u8))
+            (read_start i64)
+            (seg_start i64)
+            (seg_len i64))
+    (ret i64)
+    (effects read_mem write_mem)
+    (requires
+      (gte (var read_start) (i64 0))
+      (lte (slice_len (var dst)) (i64 1073741824))
+      (gte (var seg_start) (i64 0))
+      (gte (var seg_len) (i64 0))
+      (lte (var seg_len) (slice_len (var seg)))
+      (lte (slice_len (var seg)) (i64 1073741824))
+      (lte (var seg_len) (i64 1073741824)))
+    (body
+      (let ov (struct "conveyor_segment::SnoopOverlap")
+           (call "conveyor_segment::fn:snoop_overlap" (var read_start) (slice_len (var dst)) (var seg_start) (var seg_len)))
+      (if (field (var ov) valid)
+        (then
+          (ret (call "conveyor_segment::fn:snoop_copy" (var dst) (var seg) (var read_start) (var seg_start) (var seg_len))))
+        (else
+          (ret (i64 0))))))
+
+  ; Verified ring headroom query delegating into conveyor_ring
+  (fn "fn:ring_writable" (name "conveyor_pipeline_ring_writable") (export_c true) (vis public)
+    (params (m (ref (struct "conveyor_ring::RingMeta"))))
+    (ret i64)
+    (effects read_mem)
+    (requires
+      (and (gt (field (var m) capacity) (i64 0))
+      (and (gte (field (var m) head) (i64 0))
+      (and (lt (field (var m) head) (field (var m) capacity))
+      (and (gte (field (var m) size) (i64 0))
+           (lte (field (var m) size) (field (var m) capacity)))))))
+    (body
+      (ret (call "conveyor_ring::fn:ring_contiguous_writable" (var m)))))
+
+  ; Verified CondVar + Mutex flush/drain gate (Z3-proved timeout >= 0, lock-held wait discipline)
+  (fn "fn:flush_gate_wait" (name "conveyor_pipeline_flush_gate_wait") (export_c true) (vis public)
+    (params (mtx (ref (mutex (struct "FlushGateState"))))
+            (cv (ref condvar))
+            (timeout_ns i64))
+    (ret bool)
+    (effects read_mem write_mem lock)
+    (requires (gte (var timeout_ns) (i64 0)))
+    (body
+      (let drained bool (bool false))
+      (with_lock (var mtx) g
+        (let is_done bool
+             (or (field (var g) stopped)
+                 (and (eq (field (var g) unqueued_sealed) (i32 0))
+                 (and (eq (field (var g) pending_requests) (i32 0))
+                      (eq (field (var g) active_tasks) (i32 0))))))
+        (if (var is_done)
+          (then (set drained (bool true)))
+          (else
+            (let woke bool (condvar_wait_timeout (var cv) (var mtx) (var timeout_ns)))
+            (if (var woke)
+              (then
+                (set drained
+                     (or (field (var g) stopped)
+                         (and (eq (field (var g) unqueued_sealed) (i32 0))
+                         (and (eq (field (var g) pending_requests) (i32 0))
+                              (eq (field (var g) active_tasks) (i32 0)))))))
+              (else)))))
+      (ret (var drained))))
+
+  (fn "fn:flush_gate_update" (name "conveyor_pipeline_flush_gate_update") (export_c true) (vis public)
+    (params (mtx (ref (mutex (struct "FlushGateState"))))
+            (cv (ref condvar))
+            (unqueued i32)
+            (pending i32)
+            (active i32)
+            (stopped bool))
+    (ret void)
+    (effects read_mem write_mem lock)
+    (body
+      (with_lock (var mtx) g
+        (field_set g unqueued_sealed (var unqueued))
+        (field_set g pending_requests (var pending))
+        (field_set g active_tasks (var active))
+        (field_set g stopped (var stopped))
+        (if (or (var stopped)
+                (and (eq (var unqueued) (i32 0))
+                (and (eq (var pending) (i32 0))
+                     (eq (var active) (i32 0)))))
+          (then (condvar_notify_all (var cv)))
+          (else)))
+      (ret)))
+
+  ; Multi-threaded Arc<Mutex<HandoffState>> + Arc<CondVar> verified worker handoff
+  (fn "fn:handoff_worker" (name "conveyor_handoff_worker") (vis private)
+    (params (m (arc (mutex (struct "HandoffState"))))
+            (cv (arc condvar))
+            (val i64))
+    (ret void)
+    (effects read_mem write_mem lock alloc)
+    (body
+      (with_lock (arc_deref (var m)) st
+        (field_set st payload (var val))
+        (field_set st ready (bool true))
+        (condvar_notify_one (arc_deref (var cv))))
+      (ret)))
+
+  (fn "fn:arc_handoff_selftest" (name "conveyor_pipeline_arc_handoff_selftest") (export_c true) (vis public)
+    (params (val i64))
+    (ret i64)
+    (effects read_mem write_mem lock alloc thread)
+    (body
+      (let m_res (result (arc (mutex (struct "HandoffState"))) i32)
+           (arc_new (mutex (struct "HandoffState"))
+             (mutex_new (struct "HandoffState") (struct_init "HandoffState" (bool false) (i64 0)))))
+      (match (var m_res)
+        (arm "Ok" m
+          (let cv_res (result (arc condvar) i32)
+               (arc_new condvar (condvar_new)))
+          (match (var cv_res)
+            (arm "Ok" cv
+              (let m2 (arc (mutex (struct "HandoffState"))) (arc_clone (var m)))
+              (let cv2 (arc condvar) (arc_clone (var cv)))
+              (let th (thread_handle void) (spawn "fn:handoff_worker" (var m2) (var cv2) (var val)))
+              (let got i64 (i64 0))
+              (let tries i32 (i32 0))
+              (with_lock (arc_deref (var m)) st
+                (while (and (not (field (var st) ready)) (lt (var tries) (i32 16)))
+                  (invariant (and (gte (var tries) (i32 0)) (lte (var tries) (i32 16))))
+                  (decreases (sub (i32 16) (var tries)))
+                  (body
+                    (expr (condvar_wait_timeout (arc_deref (var cv)) (arc_deref (var m)) (i64 2000000000)))
+                    (set tries (add (var tries) (i32 1)))))
+                (set got (field (var st) payload)))
+              (expr (join th))
+              (ret (var got)))
+            (arm "Err" _
+              (ret (i64 -2)))))
+        (arm "Err" _
+          (ret (i64 -1))))))
+)

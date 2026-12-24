@@ -1,0 +1,219 @@
+(module "conveyor_telemetry"
+  (ir_version 8)
+
+  ; Cache-line-isolated atomic telemetry state matching libconveyor::Telemetry
+  (struct "TelemetryState" (vis public) (align 64)
+    (field bytes_written (atomic u64))
+    (field bytes_read (atomic u64))
+    (field write_latency_us_sum (atomic u64))
+    (field write_ops_count (atomic u64))
+    (field read_latency_us_sum (atomic u64))
+    (field read_ops_count (atomic u64))
+    (field write_buffer_full_events (atomic u64))
+    (field last_error_code (atomic i32)))
+
+  ; C-ABI compatible snapshot matching conveyor_stats_t
+  (struct "TelemetrySnapshot" (vis public)
+    (field bytes_written u64)
+    (field bytes_read u64)
+    (field avg_write_latency_ms u64)
+    (field avg_read_latency_ms u64)
+    (field write_buffer_full_events u64)
+    (field last_error_code i32))
+
+  (fn "fn:atomic_swap_zero_slot" (name "conveyor_tel_swap_zero_slot") (vis private)
+    (params (st (ref (struct "TelemetryState"))) (slot_id i32))
+    (ret u64)
+    (effects read_mem write_mem lock)
+    (body
+      (let cur u64 (u64 0))
+      (let tries i32 (i32 0))
+      (if (eq (var slot_id) (i32 0))
+        (then
+          (set cur (atomic_load relaxed (field (var st) bytes_written)))
+          (while (and (neq (var cur) (u64 0)) (lt (var tries) (i32 64)))
+            (invariant (and (gte (var tries) (i32 0)) (lte (var tries) (i32 64))))
+            (decreases (sub (i32 64) (var tries)))
+            (body
+              (if (atomic_cas acq_rel relaxed (field (var st) bytes_written) (var cur) (u64 0))
+                (then (ret (var cur)))
+                (else
+                  (set cur (atomic_load relaxed (field (var st) bytes_written)))
+                  (set tries (add (var tries) (i32 1)))))))
+          (ret (var cur)))
+        (else))
+      (if (eq (var slot_id) (i32 1))
+        (then
+          (set cur (atomic_load relaxed (field (var st) bytes_read)))
+          (while (and (neq (var cur) (u64 0)) (lt (var tries) (i32 64)))
+            (invariant (and (gte (var tries) (i32 0)) (lte (var tries) (i32 64))))
+            (decreases (sub (i32 64) (var tries)))
+            (body
+              (if (atomic_cas acq_rel relaxed (field (var st) bytes_read) (var cur) (u64 0))
+                (then (ret (var cur)))
+                (else
+                  (set cur (atomic_load relaxed (field (var st) bytes_read)))
+                  (set tries (add (var tries) (i32 1)))))))
+          (ret (var cur)))
+        (else))
+      (if (eq (var slot_id) (i32 2))
+        (then
+          (set cur (atomic_load relaxed (field (var st) write_ops_count)))
+          (while (and (neq (var cur) (u64 0)) (lt (var tries) (i32 64)))
+            (invariant (and (gte (var tries) (i32 0)) (lte (var tries) (i32 64))))
+            (decreases (sub (i32 64) (var tries)))
+            (body
+              (if (atomic_cas acq_rel relaxed (field (var st) write_ops_count) (var cur) (u64 0))
+                (then (ret (var cur)))
+                (else
+                  (set cur (atomic_load relaxed (field (var st) write_ops_count)))
+                  (set tries (add (var tries) (i32 1)))))))
+          (ret (var cur)))
+        (else))
+      (if (eq (var slot_id) (i32 3))
+        (then
+          (set cur (atomic_load relaxed (field (var st) write_latency_us_sum)))
+          (while (and (neq (var cur) (u64 0)) (lt (var tries) (i32 64)))
+            (invariant (and (gte (var tries) (i32 0)) (lte (var tries) (i32 64))))
+            (decreases (sub (i32 64) (var tries)))
+            (body
+              (if (atomic_cas acq_rel relaxed (field (var st) write_latency_us_sum) (var cur) (u64 0))
+                (then (ret (var cur)))
+                (else
+                  (set cur (atomic_load relaxed (field (var st) write_latency_us_sum)))
+                  (set tries (add (var tries) (i32 1)))))))
+          (ret (var cur)))
+        (else))
+      (if (eq (var slot_id) (i32 4))
+        (then
+          (set cur (atomic_load relaxed (field (var st) read_ops_count)))
+          (while (and (neq (var cur) (u64 0)) (lt (var tries) (i32 64)))
+            (invariant (and (gte (var tries) (i32 0)) (lte (var tries) (i32 64))))
+            (decreases (sub (i32 64) (var tries)))
+            (body
+              (if (atomic_cas acq_rel relaxed (field (var st) read_ops_count) (var cur) (u64 0))
+                (then (ret (var cur)))
+                (else
+                  (set cur (atomic_load relaxed (field (var st) read_ops_count)))
+                  (set tries (add (var tries) (i32 1)))))))
+          (ret (var cur)))
+        (else))
+      (if (eq (var slot_id) (i32 5))
+        (then
+          (set cur (atomic_load relaxed (field (var st) read_latency_us_sum)))
+          (while (and (neq (var cur) (u64 0)) (lt (var tries) (i32 64)))
+            (invariant (and (gte (var tries) (i32 0)) (lte (var tries) (i32 64))))
+            (decreases (sub (i32 64) (var tries)))
+            (body
+              (if (atomic_cas acq_rel relaxed (field (var st) read_latency_us_sum) (var cur) (u64 0))
+                (then (ret (var cur)))
+                (else
+                  (set cur (atomic_load relaxed (field (var st) read_latency_us_sum)))
+                  (set tries (add (var tries) (i32 1)))))))
+          (ret (var cur)))
+        (else))
+      (set cur (atomic_load relaxed (field (var st) write_buffer_full_events)))
+      (while (and (neq (var cur) (u64 0)) (lt (var tries) (i32 64)))
+        (invariant (and (gte (var tries) (i32 0)) (lte (var tries) (i32 64))))
+        (decreases (sub (i32 64) (var tries)))
+        (body
+          (if (atomic_cas acq_rel relaxed (field (var st) write_buffer_full_events) (var cur) (u64 0))
+            (then (ret (var cur)))
+            (else
+              (set cur (atomic_load relaxed (field (var st) write_buffer_full_events)))
+              (set tries (add (var tries) (i32 1)))))))
+      (ret (var cur))))
+
+  (fn "fn:avg_ms" (name "conveyor_tel_avg_ms") (vis private)
+    (params (sum_us u64) (ops u64))
+    (ret u64)
+    (effects pure)
+    (body
+      (if (eq (var ops) (u64 0))
+        (then (ret (u64 0)))
+        (else
+          (let avg_us u64 (div (var sum_us) (var ops)))
+          (ret (div (var avg_us) (u64 1000)))))))
+
+  (fn "fn:record_write" (name "conveyor_telemetry_record_write") (export_c true) (vis public)
+    (params (st (ref (struct "TelemetryState")))
+            (bytes u64)
+            (lat_us u64)
+            (success bool))
+    (ret void)
+    (effects read_mem write_mem lock)
+    (body
+      (expr (atomic_fetch_add relaxed (field (var st) write_latency_us_sum) (var lat_us)))
+      (expr (atomic_fetch_add relaxed (field (var st) write_ops_count) (u64 1)))
+      (if (var success)
+        (then (expr (atomic_fetch_add relaxed (field (var st) bytes_written) (var bytes))))
+        (else))
+      (ret)))
+
+  (fn "fn:record_read" (name "conveyor_telemetry_record_read") (export_c true) (vis public)
+    (params (st (ref (struct "TelemetryState")))
+            (bytes u64)
+            (lat_us u64))
+    (ret void)
+    (effects read_mem write_mem lock)
+    (body
+      (expr (atomic_fetch_add relaxed (field (var st) read_latency_us_sum) (var lat_us)))
+      (expr (atomic_fetch_add relaxed (field (var st) read_ops_count) (u64 1)))
+      (if (gt (var bytes) (u64 0))
+        (then (expr (atomic_fetch_add relaxed (field (var st) bytes_read) (var bytes))))
+        (else))
+      (ret)))
+
+  (fn "fn:record_buffer_full" (name "conveyor_telemetry_record_buffer_full") (export_c true) (vis public)
+    (params (st (ref (struct "TelemetryState"))))
+    (ret void)
+    (effects read_mem write_mem lock)
+    (body
+      (expr (atomic_fetch_add relaxed (field (var st) write_buffer_full_events) (u64 1)))
+      (ret)))
+
+  (fn "fn:set_error" (name "conveyor_telemetry_set_error") (export_c true) (vis public)
+    (params (st (ref (struct "TelemetryState"))) (err i32))
+    (ret void)
+    (effects write_mem lock)
+    (body
+      (let code i32 (var err))
+      (if (eq (var code) (i32 0))
+        (then (set code (i32 5)))
+        (else))
+      (atomic_store release (field (var st) last_error_code) (var code))
+      (ret)))
+
+  (fn "fn:get_error" (name "conveyor_telemetry_get_error") (export_c true) (vis public)
+    (params (st (ref (struct "TelemetryState"))))
+    (ret i32)
+    (effects read_mem lock)
+    (body
+      (ret (atomic_load acquire (field (var st) last_error_code)))))
+
+  (fn "fn:clear_error" (name "conveyor_telemetry_clear_error") (export_c true) (vis public)
+    (params (st (ref (struct "TelemetryState"))))
+    (ret void)
+    (effects write_mem lock)
+    (body
+      (atomic_store release (field (var st) last_error_code) (i32 0))
+      (ret)))
+
+  (fn "fn:snapshot_reset" (name "conveyor_telemetry_snapshot_reset") (export_c true) (vis public)
+    (params (st (ref (struct "TelemetryState"))))
+    (ret (struct "TelemetrySnapshot"))
+    (effects read_mem write_mem lock)
+    (body
+      (let bw u64 (call "fn:atomic_swap_zero_slot" (var st) (i32 0)))
+      (let br u64 (call "fn:atomic_swap_zero_slot" (var st) (i32 1)))
+      (let wops u64 (call "fn:atomic_swap_zero_slot" (var st) (i32 2)))
+      (let wlat u64 (call "fn:atomic_swap_zero_slot" (var st) (i32 3)))
+      (let rops u64 (call "fn:atomic_swap_zero_slot" (var st) (i32 4)))
+      (let rlat u64 (call "fn:atomic_swap_zero_slot" (var st) (i32 5)))
+      (let full u64 (call "fn:atomic_swap_zero_slot" (var st) (i32 6)))
+      (let err i32 (atomic_load acquire (field (var st) last_error_code)))
+      (let avg_w u64 (call "fn:avg_ms" (var wlat) (var wops)))
+      (let avg_r u64 (call "fn:avg_ms" (var rlat) (var rops)))
+      (ret (struct_init "TelemetrySnapshot"
+             (var bw) (var br) (var avg_w) (var avg_r) (var full) (var err)))))
+)

@@ -22,6 +22,18 @@
     {
       "name": "conveyor_pool",
       "path": "modules/conveyor_pool.telos"
+    },
+    {
+      "name": "conveyor_storage",
+      "path": "modules/conveyor_storage.telos"
+    },
+    {
+      "name": "conveyor_telemetry",
+      "path": "modules/conveyor_telemetry.telos"
+    },
+    {
+      "name": "conveyor_pipeline",
+      "path": "modules/conveyor_pipeline.telos"
     }
   ],
   "schema_version": 1,

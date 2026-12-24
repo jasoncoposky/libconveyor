@@ -224,6 +224,28 @@ struct ReadPipeline {
     void worker_run(const ReadSegmentPtr& seg) {
         ssize_t bytes_read = 0;
         int saved_errno = 0;
+        size_t lat_us = 0;
+        auto t1 = std::chrono::steady_clock::now();
+#ifdef LIBCONVEYOR_USE_TELOS
+        StorageOps t_ops{};
+        t_ops.pwrite_fn = reinterpret_cast<decltype(StorageOps::pwrite_fn)>(ops.pwrite);
+        t_ops.pread_fn = reinterpret_cast<decltype(StorageOps::pread_fn)>(ops.pread);
+        t_ops.lseek_fn = reinterpret_cast<decltype(StorageOps::lseek_fn)>(ops.lseek);
+        while (true) {
+            IoTimedResult ior = conveyor_storage_pread_timed(
+                t_ops,
+                static_cast<StorageHandle>(handle),
+                static_cast<RawBuf>(seg->buffer.get()),
+                static_cast<uint64_t>(seg->capacity),
+                static_cast<int64_t>(seg->file_offset));
+            bytes_read = static_cast<ssize_t>(ior.bytes);
+            lat_us = static_cast<size_t>(ior.latency_us);
+            if (bytes_read < 0 && errno == EINTR) continue;
+            if (bytes_read < 0) saved_errno = errno ? errno : EIO;
+            break;
+        }
+        t1 = std::chrono::steady_clock::now();
+#else
         auto t0 = std::chrono::steady_clock::now();
         while (true) {
             bytes_read = ops.pread(handle, seg->buffer.get(), seg->capacity, seg->file_offset);
@@ -231,9 +253,10 @@ struct ReadPipeline {
             if (bytes_read < 0) saved_errno = errno ? errno : EIO;
             break;
         }
-        auto t1 = std::chrono::steady_clock::now();
-        auto lat_us = static_cast<size_t>(
+        t1 = std::chrono::steady_clock::now();
+        lat_us = static_cast<size_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+#endif
 
         {
             std::unique_lock<std::mutex> lock(mutex);
