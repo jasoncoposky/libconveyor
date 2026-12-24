@@ -8,7 +8,22 @@
 #include <cstring> // For std::memcpy
 
 #ifdef LIBCONVEYOR_USE_TELOS
+#ifndef LIBCONVEYOR_CONVEYOR_H
 #include "conveyor_telos.h"
+#else
+#include <stdint.h>
+extern "C" {
+typedef struct telos_slice_u8 { const uint8_t* ptr; int64_t len; } telos_slice_u8;
+typedef struct telos_mut_slice_u8 { uint8_t* ptr; int64_t len; } telos_mut_slice_u8;
+typedef struct RingMeta { int64_t capacity; int64_t head; int64_t tail; int64_t size; } RingMeta;
+int64_t conveyor_ring_contiguous_writable(const RingMeta* m);
+int64_t conveyor_ring_contiguous_readable(const RingMeta* m);
+void conveyor_ring_commit_write(RingMeta* m, int64_t bytes_written);
+int64_t conveyor_ring_write(RingMeta* m, telos_mut_slice_u8 ring, telos_slice_u8 src);
+int64_t conveyor_ring_read(RingMeta* m, telos_slice_u8 ring, telos_mut_slice_u8 dst);
+int64_t conveyor_ring_unroll(RingMeta* m, telos_slice_u8 old_buf, telos_mut_slice_u8 new_buf);
+}
+#endif
 #endif
 
 namespace libconveyor {

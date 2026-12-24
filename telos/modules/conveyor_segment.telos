@@ -1,10 +1,9 @@
 (module "conveyor_segment"
-  (ir_version 7)
+  (ir_version 9)
 
-  ; 3-cache-line (192-byte, align 64) lock-free write segment metadata:
-  ;   Line 0 [0..63]:    read-mostly capacity & file_offset
-  ;   Line 1 [64..127]:  producer reservation cursor & sealed target
-  ;   Line 2 [128..191]: completion tracking & lifecycle flags
+  (import "conveyor_pool")
+
+  ; 3-cache-line (192-byte, align 64) lock-free write segment metadata (preserved for parity ABI)
   (struct "SegmentLayout" (vis public) (align 64)
     (field capacity u64)
     (field file_offset i64)
@@ -13,6 +12,33 @@
     (field committed_bytes (atomic u64) (align 64))
     (field active_writers (atomic u32))
     (field is_sealed (atomic u32)))
+
+  ; Full heap-allocated WriteSegment with custom Arc drop hook recycling slab back to conveyor_pool
+  (struct "WriteSegment" (vis public) (align 64)
+    (field data_addr u64)
+    (field capacity u64)
+    (field file_offset (atomic i64))
+    (field owns_memory bool)
+    (field from_pool bool)
+    (field reserved_cursor (atomic u64) (align 64))
+    (field sealed_size (atomic u64))
+    (field committed_bytes (atomic u64) (align 64))
+    (field active_writers (atomic u32))
+    (field is_sealed (atomic u32)))
+
+  ; Full heap-allocated ReadSegment with custom Arc drop hook recycling slab back to conveyor_pool.
+  ; Mutable fields are atomic so ReadPipeline can mutate under its queue mutex with zero extra lock.
+  (struct "ReadSegment" (vis public) (align 64)
+    (field data_addr u64)
+    (field capacity u64)
+    (field file_offset i64)
+    (field valid_bytes (atomic u64))
+    (field consumed_bytes (atomic u64))
+    (field generation (atomic u64))
+    (field ready (atomic u32))
+    (field is_eof (atomic u32))
+    (field is_short (atomic u32))
+    (field error_code (atomic i32)))
 
   (struct "ReserveResult" (vis public)
     (field offset u64)
@@ -24,6 +50,141 @@
     (field dest_offset i64)
     (field src_offset i64)
     (field copy_len i64))
+
+  ; Custom Arc destructor for WriteSegment: returns slab to BufferPool or frees aligned memory
+  (fn "fn:write_seg_drop" (name "conveyor_write_seg_drop") (vis private)
+    (params (seg (mut_ref (struct "WriteSegment"))))
+    (ret void)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (let addr u64 (field (var seg) data_addr))
+      (if (and (neq (var addr) (u64 0)) (field (var seg) owns_memory))
+        (then
+          (if (field (var seg) from_pool)
+            (then (expr (call "conveyor_pool::fn:pool_release" (var addr) (field (var seg) capacity))))
+            (else (aligned_free_bytes (bitcast (handle "RawBuf") (var addr))))))
+        (else))
+      (ret)))
+
+  ; Custom Arc destructor for ReadSegment: returns slab to BufferPool
+  (fn "fn:read_seg_drop" (name "conveyor_read_seg_drop") (vis private)
+    (params (seg (mut_ref (struct "ReadSegment"))))
+    (ret void)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (let addr u64 (field (var seg) data_addr))
+      (if (neq (var addr) (u64 0))
+        (then (expr (call "conveyor_pool::fn:pool_release" (var addr) (field (var seg) capacity))))
+        (else))
+      (ret)))
+
+  (fn "fn:write_seg_new" (name "conveyor_write_seg_new") (vis public)
+    (params (data_addr u64) (cap u64) (owns bool) (from_pool bool))
+    (ret (result (arc (struct "WriteSegment")) i32))
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (let s (struct "WriteSegment")
+           (struct_init "WriteSegment"
+             (var data_addr)
+             (var cap)
+             (atomic_new i64 (i64 0))
+             (var owns)
+             (var from_pool)
+             (atomic_new u64 (u64 0))
+             (atomic_new u64 (u64 0))
+             (atomic_new u64 (u64 0))
+             (atomic_new u32 (u32 1))
+             (atomic_new u32 (u32 0))))
+      (ret (arc_new_with_drop (struct "WriteSegment") (var s) (fn_addr "fn:write_seg_drop")))))
+
+  (fn "fn:write_seg_reset" (name "conveyor_write_seg_reset") (vis public)
+    (params (seg (ref (struct "WriteSegment"))) (file_off i64))
+    (ret void)
+    (effects write_mem lock)
+    (body
+      (atomic_store relaxed (field (var seg) file_offset) (var file_off))
+      (atomic_store relaxed (field (var seg) reserved_cursor) (u64 0))
+      (atomic_store relaxed (field (var seg) sealed_size) (u64 0))
+      (atomic_store relaxed (field (var seg) committed_bytes) (u64 0))
+      (atomic_store relaxed (field (var seg) active_writers) (u32 1))
+      (atomic_store release (field (var seg) is_sealed) (u32 0))
+      (ret)))
+
+  (fn "fn:write_seg_try_reserve" (name "conveyor_write_seg_try_reserve") (vis public)
+    (params (seg (ref (struct "WriteSegment"))) (remaining u64))
+    (ret (struct "ReserveResult"))
+    (effects read_mem write_mem lock)
+    (body
+      (let sealed u32 (atomic_load relaxed (field (var seg) is_sealed)))
+      (if (neq (var sealed) (u32 0))
+        (then (ret (struct_init "ReserveResult" (u64 0) (u64 0) (bool false))))
+        (else))
+      (let cap u64 (field (var seg) capacity))
+      (let peek_cur u64 (atomic_load relaxed (field (var seg) reserved_cursor)))
+      (if (gte (var peek_cur) (var cap))
+        (then (ret (struct_init "ReserveResult" (u64 0) (u64 0) (bool false))))
+        (else))
+      (let cur u64 (atomic_fetch_add acq_rel (field (var seg) reserved_cursor) (var remaining)))
+      (if (gte (var cur) (var cap))
+        (then (ret (struct_init "ReserveResult" (u64 0) (u64 0) (bool false))))
+        (else))
+      (let avail u64 (sub (var cap) (var cur)))
+      (let res u64 (var remaining))
+      (if (lt (var avail) (var res))
+        (then (set res (var avail)))
+        (else))
+      (expr (atomic_fetch_add relaxed (field (var seg) active_writers) (u32 1)))
+      (let full bool (eq (add (var cur) (var res)) (var cap)))
+      (ret (struct_init "ReserveResult" (var cur) (var res) (var full)))))
+
+  (fn "fn:read_seg_new" (name "conveyor_read_seg_new") (vis public)
+    (params (data_addr u64) (cap u64) (file_off i64) (gen u64))
+    (ret (result (arc (struct "ReadSegment")) i32))
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (let s (struct "ReadSegment")
+           (struct_init "ReadSegment"
+             (var data_addr)
+             (var cap)
+             (var file_off)
+             (atomic_new u64 (u64 0))
+             (atomic_new u64 (u64 0))
+             (atomic_new u64 (var gen))
+             (atomic_new u32 (u32 0))
+             (atomic_new u32 (u32 0))
+             (atomic_new u32 (u32 0))
+             (atomic_new i32 (i32 0))))
+      (ret (arc_new_with_drop (struct "ReadSegment") (var s) (fn_addr "fn:read_seg_drop")))))
+
+  (fn "fn:read_seg_remaining" (name "conveyor_read_seg_remaining") (vis public)
+    (params (seg (ref (struct "ReadSegment"))))
+    (ret u64)
+    (effects read_mem lock)
+    (body
+      (let cons u64 (atomic_load relaxed (field (var seg) consumed_bytes)))
+      (let is_rdy u32 (atomic_load relaxed (field (var seg) ready)))
+      (if (eq (var is_rdy) (u32 0))
+        (then
+          (let cap u64 (field (var seg) capacity))
+          (if (gt (var cap) (var cons))
+            (then (ret (sub (var cap) (var cons))))
+            (else (ret (u64 0)))))
+        (else
+          (let vb u64 (atomic_load relaxed (field (var seg) valid_bytes)))
+          (if (gt (var vb) (var cons))
+            (then (ret (sub (var vb) (var cons))))
+            (else (ret (u64 0))))))))
+
+  (fn "fn:read_seg_end_offset" (name "conveyor_read_seg_end_offset") (vis public)
+    (params (seg (ref (struct "ReadSegment"))))
+    (ret i64)
+    (effects read_mem lock)
+    (body
+      (let base i64 (field (var seg) file_offset))
+      (let is_rdy u32 (atomic_load relaxed (field (var seg) ready)))
+      (if (neq (var is_rdy) (u32 0))
+        (then (ret (add (var base) (cast i64 (atomic_load relaxed (field (var seg) valid_bytes))))))
+        (else (ret (add (var base) (cast i64 (field (var seg) capacity))))))))
 
   (fn "fn:seg_try_reserve" (name "conveyor_seg_try_reserve") (export_c true) (vis public)
     (params (seg (ref (struct "SegmentLayout"))) (remaining u64))
@@ -149,8 +310,13 @@
           (slice_copy (var dst) (i64 0) (var seg) (var s_off) (var read_len))
           (ret (var read_len)))
         (else
-          (slice_copy (var dst) (i64 0) (var seg) (var s_off) (var rem_seg))
-          (ret (var rem_seg))))))
+          (if (and (gte (var rem_seg) (i64 0))
+              (and (lte (var rem_seg) (var read_len))
+                   (lte (var s_off) (sub (slice_len (var seg)) (var rem_seg)))))
+            (then
+              (slice_copy (var dst) (i64 0) (var seg) (var s_off) (var rem_seg))
+              (ret (var rem_seg)))
+            (else (ret (i64 1))))))))
 
   (fn "fn:snoop_copy_into_dst" (name "conveyor_snoop_copy_into_dst") (vis private)
     (params (dst (mut_slice u8)) (seg (slice u8)) (d_off i64) (seg_len i64))
@@ -159,6 +325,7 @@
     (requires
       (gt (var seg_len) (i64 0))
       (lte (var seg_len) (slice_len (var seg)))
+      (lte (slice_len (var seg)) (i64 1073741824))
       (lte (var seg_len) (i64 1073741824))
       (gte (var d_off) (i64 0))
       (lt (var d_off) (slice_len (var dst)))

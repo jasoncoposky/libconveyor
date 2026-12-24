@@ -13,7 +13,17 @@
 #include <vector>
 
 #ifdef LIBCONVEYOR_USE_TELOS
+#ifndef LIBCONVEYOR_CONVEYOR_H
 #include "conveyor_telos.h"
+#else
+extern "C" {
+int32_t conveyor_pool_bucket_index(uint64_t size);
+uint64_t conveyor_pool_slab_align(uint64_t size);
+uint64_t conveyor_pool_acquire(uint64_t req_size, uint64_t req_align);
+void conveyor_pool_release(uint64_t ptr, uint64_t size);
+void conveyor_pool_prewarm(uint64_t total_bytes, uint64_t chunk_size, uint64_t align);
+}
+#endif
 #endif
 
 namespace libconveyor {

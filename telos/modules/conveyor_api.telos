@@ -1,0 +1,1416 @@
+(module "conveyor_api"
+  (ir_version 9)
+
+  (import "conveyor_kalman")
+  (import "conveyor_segment")
+  (import "conveyor_pool")
+  (import "conveyor_storage")
+  (import "conveyor_telemetry")
+  (import "conveyor_threadpool")
+  (import "conveyor_pipeline")
+
+  ; ==========================================================================
+  ; C-ABI helper writers for nullable out-pointers (size_t*, stats*, view*)
+  ; ==========================================================================
+
+  (fn "fn:write_u64_out" (name "conveyor_api_write_u64_out") (vis private)
+    (params (sl (mut_slice u8)) (val u64))
+    (ret void)
+    (effects read_mem write_mem)
+    (requires (gte (slice_len (var sl)) (i64 8)))
+    (body
+      (slice_store_u64_le sl (i64 0) (var val))
+      (ret)))
+
+  (fn "fn:write_stats_out" (name "conveyor_api_write_stats_out") (vis private)
+    (params (sl (mut_slice u8)) (snap (struct "conveyor_telemetry::TelemetrySnapshot")))
+    (ret void)
+    (effects read_mem write_mem)
+    (requires (gte (slice_len (var sl)) (i64 48)))
+    (body
+      (slice_store_u64_le sl (i64 0) (field (var snap) bytes_written))
+      (slice_store_u64_le sl (i64 8) (field (var snap) bytes_read))
+      (slice_store_u64_le sl (i64 16) (field (var snap) avg_write_latency_ms))
+      (slice_store_u64_le sl (i64 24) (field (var snap) avg_read_latency_ms))
+      (slice_store_u64_le sl (i64 32) (field (var snap) write_buffer_full_events))
+      (slice_store_u32_le sl (i64 40) (cast u32 (field (var snap) last_error_code)))
+      (slice_store_u32_le sl (i64 44) (u32 0))
+      (ret)))
+
+  (fn "fn:write_view_out" (name "conveyor_api_write_view_out") (vis private)
+    (params (sl (mut_slice u8)) (data_addr u64) (sz u64) (pin_addr u64))
+    (ret void)
+    (effects read_mem write_mem)
+    (requires (gte (slice_len (var sl)) (i64 24)))
+    (body
+      (slice_store_u64_le sl (i64 0) (var data_addr))
+      (slice_store_u64_le sl (i64 8) (var sz))
+      (slice_store_u64_le sl (i64 16) (var pin_addr))
+      (ret)))
+
+  (fn "fn:read_view_pin" (name "conveyor_api_read_view_pin") (vis private)
+    (params (sl (slice u8)))
+    (ret u64)
+    (effects read_mem)
+    (requires (gte (slice_len (var sl)) (i64 24)))
+    (body
+      (ret (slice_load_u64_le (var sl) (i64 16)))))
+
+  ; ==========================================================================
+  ; 1. conveyor_create(const conveyor_config_t* cfg) -> conveyor_t*
+  ; ==========================================================================
+
+  (fn "fn:conveyor_create" (name "conveyor_create") (export_c true) (vis public)
+    (params (cfg (ref (struct "conveyor_pipeline::ConveyorConfig"))))
+    (ret (handle "Conveyor"))
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (let plan (struct "conveyor_pipeline::PipelinePlan")
+           (call "conveyor_pipeline::fn:plan_config"
+             (field (var cfg) initial_write_size)
+             (field (var cfg) max_write_size)
+             (field (var cfg) initial_read_size)
+             (field (var cfg) max_read_size)
+             (field (var cfg) write_chunk_size)
+             (field (var cfg) read_chunk_size)))
+      (let init_w u64 (field (var plan) init_write_cap))
+      (let max_w u64 (field (var plan) max_write_cap))
+      (let init_r u64 (field (var plan) init_read_cap))
+      (let max_r u64 (field (var plan) max_read_cap))
+      (let w_chunk u64 (field (var plan) write_chunk))
+      (let r_chunk u64 (field (var plan) read_chunk))
+
+      (let tp u64 (call "conveyor_threadpool::fn:tp_get_shared"))
+
+      ; Prewarm BufferPool for large write buffers (matching C++ WritePipeline::init)
+      (if (and (gte (var init_w) (u64 134217728))
+          (and (gt (var max_w) (var init_w))
+               (gte (var w_chunk) (u64 1048576))))
+        (then (expr (call "conveyor_pool::fn:pool_prewarm" (var max_w) (var w_chunk) (u64 4096))))
+        (else))
+
+      ; Initialize Kalman BDP controller if adaptive read window enabled
+      (let kf_init_flag bool (and (gt (var init_r) (u64 0)) (gt (var max_r) (var init_r))))
+      (let kf_min i64 (cast i64 (var init_r)))
+      (let kf_max i64 (cast i64 (var max_r)))
+      (let kf (struct "conveyor_kalman::KalmanState")
+           (struct_init "conveyor_kalman::KalmanState"
+             (f64 0.0) (f64 0.0)
+             (f64 1000000000000.0) (f64 0.0) (f64 0.0) (f64 1000000000000.0)
+             (f64 0.0) (f64 1.0)
+             (f64 10000000000.0) (f64 100000000000.0) (f64 0.0000001) (f64 0.000001)
+             (var kf_min) (var kf_max) (var kf_min) (var kf_min) (i32 0) (i64 0) (var kf_init_flag)))
+      (let now_ns i64 (clock_monotonic_ns))
+
+      ; Determine initial file offset via lseek callback
+      (let flags i32 (field (var cfg) flags))
+      (let ops (struct "conveyor_storage::StorageOps") (field (var cfg) ops))
+      (let h_addr u64 (field (var cfg) handle))
+      (let start_pos i64 (i64 0))
+      (let append_pos i64 (i64 0))
+      (let lsk (fn_ptr (params (handle "StorageHandle") i64 i32) (ret i64) (effects ffi))
+           (field (var ops) lseek_fn))
+      (if (not (fn_ptr_is_null (var lsk)))
+        (then
+          (let sh (handle "StorageHandle") (bitcast (handle "StorageHandle") (var h_addr)))
+          (if (neq (& (var flags) (i32 1024)) (i32 0))
+            (then
+              (let ep i64 (call "conveyor_storage::fn:lseek_checked" (var ops) (var sh) (i64 0) (i32 2)))
+              (set start_pos (var ep))
+              (set append_pos (var ep)))
+            (else
+              (let cp i64 (call "conveyor_storage::fn:lseek_checked" (var ops) (var sh) (i64 0) (i32 1)))
+              (set start_pos (var cp)))))
+        (else))
+
+      ; Allocate TelemetryState Arc
+      (let tel_init (struct "conveyor_telemetry::TelemetryState")
+           (struct_init "conveyor_telemetry::TelemetryState"
+             (atomic_new u64 (u64 0)) (atomic_new u64 (u64 0))
+             (atomic_new u64 (u64 0)) (atomic_new u64 (u64 0))
+             (atomic_new u64 (u64 0)) (atomic_new u64 (u64 0))
+             (atomic_new u64 (u64 0)) (atomic_new i32 (i32 0))))
+      (let tel_res (result (arc (struct "conveyor_telemetry::TelemetryState")) i32)
+           (arc_new (struct "conveyor_telemetry::TelemetryState") (var tel_init)))
+      (match (var tel_res)
+        (arm "Err" _ (ret (handle_null "Conveyor")))
+        (arm "Ok" tel_arc
+          (let rot_init (struct "conveyor_pipeline::WpRotState")
+               (struct_init "conveyor_pipeline::WpRotState"
+                 (vec_new (arc (struct "conveyor_segment::WriteSegment")))
+                 (vec_new (arc (struct "conveyor_segment::WriteSegment")))
+                 (vec_new (arc (struct "conveyor_segment::WriteSegment")))))
+          (let wq_init (struct "conveyor_pipeline::WpQueueState")
+               (struct_init "conveyor_pipeline::WpQueueState"
+                 (vec_new (arc (struct "conveyor_segment::WriteSegment")))))
+          (let ext_init (struct "conveyor_pipeline::WpExtState")
+               (struct_init "conveyor_pipeline::WpExtState"
+                 (vec_new (arc (struct "conveyor_segment::WriteSegment")))))
+          (let rp_init (struct "conveyor_pipeline::RpState")
+               (struct_init "conveyor_pipeline::RpState"
+                 (var init_r) (var r_chunk) (u64 0) (u64 0) (u64 0)
+                 (bool false) (i64 -1) (u64 0) (var now_ns) (var kf)
+                 (vec_new (arc (struct "conveyor_segment::ReadSegment")))))
+
+          (let st_init (struct "conveyor_pipeline::ConveyorState")
+               (struct_init "conveyor_pipeline::ConveyorState"
+                 (var h_addr) (var flags) (var ops) (var tp)
+                 (var w_chunk) (var init_w) (var max_w) (var init_r) (var max_r)
+                 (atomic_new i64 (var start_pos))
+                 (atomic_new i64 (var start_pos))
+                 (atomic_new i64 (var append_pos))
+                 (atomic_new i64 (var start_pos))
+                 (atomic_new u64 (u64 0))
+                 (atomic_new u64 (u64 0))
+                 (var tel_arc)
+                 (atomic_new u64 (u64 0))
+                 (atomic_new u32 (u32 0))
+                 (atomic_new i32 (i32 0))
+                 (atomic_new i32 (i32 0))
+                 (atomic_new i32 (i32 0))
+                 (atomic_new u64 (u64 0))
+                 (atomic_new u32 (u32 0))
+                 (atomic_new u64 (u64 0))
+                 (mutex_new (struct "conveyor_pipeline::WpRotState") (var rot_init))
+                 (condvar_new)
+                 (mutex_new (struct "conveyor_pipeline::WpQueueState") (var wq_init))
+                 (mutex_new (struct "conveyor_pipeline::WpExtState") (var ext_init))
+                 (mutex_new bool (bool false))
+                 (condvar_new)
+                 (mutex_new bool (bool false))
+                 (condvar_new)
+                 (atomic_new i32 (i32 0))
+                 (atomic_new u32 (u32 0))
+                 (atomic_new u32 (u32 0))
+                 (atomic_new i64 (var start_pos))
+                 (atomic_new u32 (u32 0))
+                 (mutex_new (struct "conveyor_pipeline::RpState") (var rp_init))
+                 (condvar_new)
+                 (condvar_new)))
+
+          (let ar (result (arc (struct "conveyor_pipeline::ConveyorState")) i32)
+               (arc_new (struct "conveyor_pipeline::ConveyorState") (var st_init)))
+          (match (var ar)
+            (arm "Err" _ (ret (handle_null "Conveyor")))
+            (arm "Ok" conv_arc
+              (let raw_h (handle "Conveyor") (arc_into_raw (var conv_arc) "Conveyor"))
+              (let conv_raw u64 (bitcast u64 (var raw_h)))
+              (let st_h (handle "ConvH") (bitcast (handle "ConvH") (var conv_raw)))
+
+              ; Allocate initial write segments into free_segments
+              (if (and (gt (var init_w) (u64 0)) (gt (var w_chunk) (u64 0)))
+                (then
+                  (let nseg u64 (div (var init_w) (var w_chunk)))
+                  (if (eq (var nseg) (u64 0)) (then (set nseg (u64 1))) (else))
+                  (if (gt (var nseg) (u64 256)) (then (set nseg (u64 256))) (else))
+                  (let i u64 (u64 0))
+                  (while (lt (var i) (var nseg))
+                    (invariant (and (lte (var i) (var nseg)) (lte (var nseg) (u64 256))))
+                    (decreases (sub (cast i64 (var nseg)) (cast i64 (var i))))
+                    (body
+                      (let sres (result (arc (struct "conveyor_segment::WriteSegment")) i32)
+                           (call "conveyor_pipeline::fn:wp_try_alloc_segment"
+                             (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var st_h))))
+                      (match (var sres)
+                        (arm "Ok" seg
+                          (with_lock (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var st_h)) wp_rot_mtx) rot
+                            (let pr (result i64 i32) (vec_push (field (var rot) free_segments) (var seg)))
+                            (match (var pr) (arm "Ok" _ ) (arm "Err" _ ))))
+                        (arm "Err" _ ))
+                      (set i (add (var i) (u64 1))))))
+                (else))
+
+              ; Proactive read-ahead if opened read-only or read-intent RDWR
+              (let acc i32 (& (var flags) (i32 3)))
+              (let has_ct bool (neq (& (var flags) (i32 576)) (i32 0)))
+              (if (and (gt (var init_r) (u64 0))
+                       (or (eq (var acc) (i32 0))
+                           (and (neq (var h_addr) (u64 0))
+                           (and (eq (var acc) (i32 2))
+                           (and (gt (var init_r) (var init_w))
+                                (not (var has_ct)))))))
+                (then
+                  (with_lock (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var st_h)) rp_mtx) rp
+                    (expr (call "conveyor_pipeline::fn:rp_dispatch_locked"
+                            (var conv_raw)
+                            (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var st_h))
+                            (var rp)))))
+                (else))
+              (ret (var raw_h))))))))
+
+  ; ==========================================================================
+  ; 2 & 3. conveyor_stop / conveyor_destroy
+  ; ==========================================================================
+
+  (fn "fn:conveyor_stop" (name "conveyor_stop") (export_c true) (vis public)
+    (params (conv (handle "Conveyor")))
+    (ret void)
+    (effects read_mem write_mem lock ffi)
+    (body
+      (if (handle_is_null (var conv)) (then (ret)) (else))
+      (expr (call "conveyor_pipeline::fn:wp_stop_and_wait"
+              (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv))))
+      (expr (call "conveyor_pipeline::fn:rp_stop_and_wait"
+              (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv))))
+      (ret)))
+
+  (fn "fn:conveyor_destroy" (name "conveyor_destroy") (export_c true) (vis public)
+    (params (conv (handle "Conveyor")))
+    (ret void)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (if (handle_is_null (var conv)) (then (ret)) (else))
+      (let conv_u64 u64 (bitcast u64 (var conv)))
+      (let c1 (handle "Conveyor") (bitcast (handle "Conveyor") (var conv_u64)))
+      (expr (call "fn:conveyor_flush" (var c1)))
+      (let c2 (handle "Conveyor") (bitcast (handle "Conveyor") (var conv_u64)))
+      (expr (call "fn:conveyor_stop" (var c2)))
+      ; Reclaim owning Arc<ConveyorState> -> drops all Vecs & recycles all slabs cleanly
+      (let owner (arc (struct "conveyor_pipeline::ConveyorState"))
+           (arc_from_raw (struct "conveyor_pipeline::ConveyorState") (bitcast (handle "Conveyor") (var conv_u64))))
+      (ret)))
+
+  ; ==========================================================================
+  ; 4. conveyor_flush(conveyor_t* conv) -> int
+  ; ==========================================================================
+
+  (fn "fn:conveyor_flush" (name "conveyor_flush") (export_c true) (vis public)
+    (params (conv (handle "Conveyor")))
+    (ret i32)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (if (handle_is_null (var conv)) (then (ret (i32 -1))) (else))
+      (let conv_raw u64 (bitcast u64 (var conv)))
+      (with_lock (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) wp_rot_mtx) rot
+        (if (gt (vec_len (field (var rot) active_seg)) (i64 0))
+          (then
+            (expr (call "conveyor_pipeline::fn:wp_seal_active_locked"
+                    (var conv_raw)
+                    (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv))
+                    (var rot))))
+          (else)))
+      (expr (call "conveyor_pipeline::fn:wp_trigger_worker"
+              (var conv_raw)
+              (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv))
+              (bool false)))
+      (with_lock (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) wp_flush_mtx) _fg
+        (let w i64 (i64 0))
+        (let wmax i64 (i64 4611686018427387904))
+        (while (and (or (neq (atomic_load acquire (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) wp_unqueued_sealed)) (i32 0))
+                    (or (neq (atomic_load acquire (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) wp_pending_requests)) (i32 0))
+                        (neq (atomic_load acquire (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) wp_active_tasks)) (i32 0))))
+                    (lt (var w) (var wmax)))
+          (invariant (and (gte (var w) (i64 0)) (lte (var w) (var wmax))))
+          (decreases (sub (var wmax) (var w)))
+          (body
+            (condvar_wait
+              (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) wp_flush_cv)
+              (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) wp_flush_mtx))
+            (set w (add (var w) (i64 1))))))
+      (let err i32 (call "conveyor_telemetry::fn:get_error"
+                     (arc_deref (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) stats))))
+      (if (neq (var err) (i32 0))
+        (then
+          (os_errno_set (var err))
+          (ret (i32 -1)))
+        (else (ret (i32 0))))))
+
+  ; ==========================================================================
+  ; 5. conveyor_write(conveyor_t* conv, const void* buf, size_t count) -> ssize_t
+  ; ==========================================================================
+
+  (fn "fn:conveyor_write_impl" (name "conveyor_write_impl") (vis private)
+    (params (conv_raw u64)
+            (st (ref (struct "conveyor_pipeline::ConveyorState")))
+            (buf_addr u64)
+            (count u64))
+    (ret i64)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (if (eq (& (field (var st) flags) (i32 3)) (i32 0))
+        (then
+          (os_errno_set (i32 9))
+          (ret (i64 -1)))
+        (else))
+      (let sticky i32 (call "conveyor_telemetry::fn:get_error" (arc_deref (field (var st) stats))))
+      (if (neq (var sticky) (i32 0))
+        (then
+          (os_errno_set (var sticky))
+          (ret (i64 -1)))
+        (else))
+      (if (or (eq (var buf_addr) (u64 0)) (eq (var count) (u64 0)))
+        (then (ret (i64 0)))
+        (else))
+      (let max_allowed u64 (field (var st) write_chunk_size))
+      (if (gt (field (var st) max_write_capacity) (var max_allowed))
+        (then (set max_allowed (field (var st) max_write_capacity)))
+        (else))
+      (if (gt (var count) (var max_allowed))
+        (then
+          (os_errno_set (i32 90))
+          (ret (i64 -1)))
+        (else))
+
+      (expr (atomic_fetch_add release (field (var st) write_epoch) (u64 1)))
+      (let total_written u64 (u64 0))
+      (let is_append bool (neq (& (field (var st) flags) (i32 1024)) (i32 0)))
+      (let iter i64 (i64 0))
+      (let max_iter i64 (i64 4611686018427387904))
+
+      (while (and (lt (var total_written) (var count)) (lt (var iter) (var max_iter)))
+        (invariant (and (gte (var iter) (i64 0)) (lte (var iter) (var max_iter))))
+        (decreases (sub (var max_iter) (var iter)))
+        (body
+          (let se i32 (call "conveyor_telemetry::fn:get_error" (arc_deref (field (var st) stats))))
+          (if (neq (var se) (i32 0))
+            (then
+              (os_errno_set (var se))
+              (ret (i64 -1)))
+            (else))
+
+          (let remaining u64 (sub (var count) (var total_written)))
+          (let offset_in_seg u64 (u64 0))
+          (let reservation u64 (u64 0))
+          (let raw_seg_u64 u64 (u64 0))
+          (let seg_holder (vec (arc (struct "conveyor_segment::WriteSegment")))
+               (vec_new (arc (struct "conveyor_segment::WriteSegment"))))
+
+          ; 1. Lock-free fast path reservation
+          (if (neq (atomic_load relaxed (field (var st) fast_active_seg)) (u64 0))
+            (then
+              (expr (atomic_fetch_add seq_cst (field (var st) active_fast_writers) (u32 1)))
+              (set raw_seg_u64 (atomic_load acquire (field (var st) fast_active_seg)))
+              (if (neq (var raw_seg_u64) (u64 0))
+                (then
+                  (let sgh (handle "WSegH") (bitcast (handle "WSegH") (var raw_seg_u64)))
+                  (let rr (struct "conveyor_segment::ReserveResult")
+                       (call "conveyor_segment::fn:write_seg_try_reserve"
+                         (arc_borrow_raw (struct "conveyor_segment::WriteSegment") (var sgh))
+                         (var remaining)))
+                  (if (gt (field (var rr) reserved) (u64 0))
+                    (then
+                      (set offset_in_seg (field (var rr) offset))
+                      (set reservation (field (var rr) reserved))
+                      (let seg_owned (arc (struct "conveyor_segment::WriteSegment"))
+                           (arc_clone_raw (struct "conveyor_segment::WriteSegment") (var sgh)))
+                      (let pr (result i64 i32) (vec_push (var seg_holder) (var seg_owned)))
+                      (match (var pr) (arm "Ok" _ ) (arm "Err" _ ))
+                      (expr (atomic_fetch_add relaxed (field (var st) current_file_offset) (cast i64 (var reservation))))
+                      (if (var is_append)
+                        (then (expr (atomic_fetch_add relaxed (field (var st) logical_append_pos) (cast i64 (var reservation)))))
+                        (else))
+                      (if (field (var rr) became_full)
+                        (then (expr (atomic_cas release relaxed (field (var st) fast_active_seg) (var raw_seg_u64) (u64 0))))
+                        (else)))
+                    (else)))
+                (else))
+              (expr (atomic_fetch_sub release (field (var st) active_fast_writers) (u32 1))))
+            (else))
+
+          ; 2. Slow path: segment rotation / allocation / backpressure wait
+          (if (eq (var reservation) (u64 0))
+            (then
+              (let err_ret i32 (i32 0))
+              (with_lock (field (var st) wp_rot_mtx) rot
+                (let still_open bool (bool false))
+                (if (gt (vec_len (field (var rot) active_seg)) (i64 0))
+                  (then
+                    (let sealed_u u32 (atomic_load relaxed (field (arc_deref (vec_borrow (field (var rot) active_seg) (i64 0))) is_sealed)))
+                    (let cur_u u64 (atomic_load relaxed (field (arc_deref (vec_borrow (field (var rot) active_seg) (i64 0))) reserved_cursor)))
+                    (let cap_u u64 (field (arc_deref (vec_borrow (field (var rot) active_seg) (i64 0))) capacity))
+                    (if (and (eq (var sealed_u) (u32 0)) (lt (var cur_u) (var cap_u)))
+                      (then (set still_open (bool true)))
+                      (else
+                        (expr (call "conveyor_pipeline::fn:wp_seal_active_locked" (var conv_raw) (var st) (var rot))))))
+                  (else))
+
+                (if (not (var still_open))
+                  (then
+                    (let got_next bool (bool false))
+                    (let wait_iter i64 (i64 0))
+                    (let wait_max i64 (i64 1024))
+                    (while (and (not (var got_next)) (and (eq (var err_ret) (i32 0)) (lt (var wait_iter) (var wait_max))))
+                      (invariant (and (gte (var wait_iter) (i64 0)) (lte (var wait_iter) (var wait_max))))
+                      (decreases (sub (var wait_max) (var wait_iter)))
+                      (body
+                        (let popped (result (arc (struct "conveyor_segment::WriteSegment")) i32)
+                             (vec_pop (field (var rot) free_segments)))
+                        (match (var popped)
+                          (arm "Ok" next_seg
+                            (let start_off i64 (atomic_load relaxed (field (var st) current_file_offset)))
+                            (if (var is_append)
+                              (then (set start_off (atomic_load relaxed (field (var st) logical_append_pos))))
+                              (else))
+                            (expr (call "conveyor_segment::fn:write_seg_reset" (arc_deref (var next_seg)) (var start_off)))
+                            (let next_c1 (arc (struct "conveyor_segment::WriteSegment")) (arc_clone (var next_seg)))
+                            (let next_c2 (arc (struct "conveyor_segment::WriteSegment")) (arc_clone (var next_seg)))
+                            (let next_raw u64 (bitcast u64 (arc_into_raw (var next_c2) "WSegH")))
+                            ; Reclaim next_c2 refcount immediately; active_seg keeps it alive while fast_active_seg != 0
+                            (let drop_tmp (arc (struct "conveyor_segment::WriteSegment"))
+                                 (arc_from_raw (struct "conveyor_segment::WriteSegment") (bitcast (handle "WSegH") (var next_raw))))
+                            (let p1 (result i64 i32) (vec_push (field (var rot) pending_segments) (var next_c1)))
+                            (match (var p1)
+                              (arm "Ok" _ (expr (atomic_fetch_add release (field (var st) pending_segments_count) (u64 1))))
+                              (arm "Err" _ ))
+                            (let p2 (result i64 i32) (vec_push (field (var rot) active_seg) (var next_seg)))
+                            (match (var p2) (arm "Ok" _ ) (arm "Err" _ ))
+                            (atomic_store seq_cst (field (var st) fast_active_seg) (var next_raw))
+                            (set got_next (bool true)))
+                          (arm "Err" _
+                            ; Try allocating a new segment up to max_write_capacity
+                            (let ares (result (arc (struct "conveyor_segment::WriteSegment")) i32)
+                                 (call "conveyor_pipeline::fn:wp_try_alloc_segment" (var st)))
+                            (match (var ares)
+                              (arm "Ok" new_seg
+                                (let p0 (result i64 i32) (vec_push (field (var rot) free_segments) (var new_seg)))
+                                (match (var p0) (arm "Ok" _ ) (arm "Err" _ )))
+                              (arm "Err" _
+                                (expr (call "conveyor_telemetry::fn:record_buffer_full" (arc_deref (field (var st) stats))))
+                                (expr (call "conveyor_pipeline::fn:wp_trigger_worker" (var conv_raw) (var st) (bool false)))
+                                (let woke bool
+                                     (condvar_wait_timeout (field (var st) wp_free_cv) (field (var st) wp_rot_mtx) (i64 30000000000)))
+                                (let le i32 (call "conveyor_telemetry::fn:get_error" (arc_deref (field (var st) stats))))
+                                (if (neq (var le) (i32 0))
+                                  (then (set err_ret (var le)))
+                                  (else
+                                    (if (neq (atomic_load relaxed (field (var st) wp_stop_flag)) (u32 0))
+                                      (then (set err_ret (i32 108)))
+                                      (else
+                                        (if (and (not (var woke)) (eq (vec_len (field (var rot) free_segments)) (i64 0)))
+                                          (then (set err_ret (i32 110)))
+                                          (else))))))))))
+                        (set wait_iter (add (var wait_iter) (i64 1))))))
+                  (else)))
+              (if (neq (var err_ret) (i32 0))
+                (then
+                  (os_errno_set (var err_ret))
+                  (ret (i64 -1)))
+                (else)))
+            (else
+              ; 3. Perform memory copy completely outside rotation_mutex
+              (let spop (result (arc (struct "conveyor_segment::WriteSegment")) i32) (vec_pop (var seg_holder)))
+              (match (var spop)
+                (arm "Ok" seg
+                  (let seg_data u64 (field (arc_deref (var seg)) data_addr))
+                  (let seg_cap u64 (field (arc_deref (var seg)) capacity))
+                  (expr (call "conveyor_pipeline::fn:safe_memcpy_raw"
+                          (add (var seg_data) (var offset_in_seg))
+                          (add (var buf_addr) (var total_written))
+                          (var reservation)))
+                  (set total_written (add (var total_written) (var reservation)))
+
+                  ; 4. Commit bytes & seal if segment is now full
+                  (expr (atomic_fetch_add release (field (arc_deref (var seg)) committed_bytes) (var reservation)))
+                  (if (eq (add (var offset_in_seg) (var reservation)) (var seg_cap))
+                    (then
+                      (with_lock (field (var st) wp_rot_mtx) rot
+                        (if (gt (vec_len (field (var rot) active_seg)) (i64 0))
+                          (then
+                            (let a_addr u64 (field (arc_deref (vec_borrow (field (var rot) active_seg) (i64 0))) data_addr))
+                            (if (eq (var a_addr) (var seg_data))
+                              (then (expr (call "conveyor_pipeline::fn:wp_seal_active_locked" (var conv_raw) (var st) (var rot))))
+                              (else)))
+                          (else))))
+                    (else))
+
+                  (let prev_w u32 (atomic_fetch_sub acq_rel (field (arc_deref (var seg)) active_writers) (u32 1)))
+                  (if (eq (var prev_w) (u32 1))
+                    (then (expr (call "conveyor_pipeline::fn:wp_enqueue_sealed" (var conv_raw) (var st) (var seg))))
+                    (else
+                      (if (eq (var offset_in_seg) (u64 0))
+                        (then (expr (call "conveyor_pipeline::fn:wp_trigger_worker" (var conv_raw) (var st) (bool true))))
+                        (else)))))
+                (arm "Err" _ ))))
+          (set iter (add (var iter) (i64 1)))))
+      (ret (cast i64 (var total_written)))))
+
+  (fn "fn:conveyor_write" (name "conveyor_write") (export_c true) (vis public)
+    (params (conv (handle "Conveyor")) (buf (handle "RawBuf")) (count u64))
+    (ret i64)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (if (handle_is_null (var conv))
+        (then
+          (os_errno_set (i32 22))
+          (ret (i64 -1)))
+        (else))
+      (let conv_raw u64 (bitcast u64 (var conv)))
+      (let buf_addr u64 (bitcast u64 (var buf)))
+      (ret (call "fn:conveyor_write_impl"
+             (var conv_raw)
+             (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv))
+             (var buf_addr) (var count)))))
+
+  ; ==========================================================================
+  ; 6. conveyor_read(conveyor_t* conv, void* buf, size_t count) -> ssize_t
+  ; ==========================================================================
+
+  (fn "fn:conveyor_read_impl" (name "conveyor_read_impl") (vis private)
+    (params (conv_raw u64)
+            (st (ref (struct "conveyor_pipeline::ConveyorState")))
+            (buf_addr u64)
+            (count u64))
+    (ret i64)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (if (eq (& (field (var st) flags) (i32 3)) (i32 1))
+        (then
+          (os_errno_set (i32 9))
+          (ret (i64 -1)))
+        (else))
+      (let sticky i32 (call "conveyor_telemetry::fn:get_error" (arc_deref (field (var st) stats))))
+      (if (neq (var sticky) (i32 0))
+        (then
+          (os_errno_set (var sticky))
+          (ret (i64 -1)))
+        (else))
+      (if (or (eq (var buf_addr) (u64 0)) (eq (var count) (u64 0)))
+        (then (ret (i64 0)))
+        (else))
+      (if (eq (field (var st) initial_read_capacity) (u64 0))
+        (then
+          (os_errno_set (i32 22))
+          (ret (i64 -1)))
+        (else))
+
+      (let total_read i64 (i64 0))
+      (let read_start i64 (atomic_load relaxed (field (var st) current_read_offset)))
+      (let has_pending bool (gt (atomic_load acquire (field (var st) pending_segments_count)) (u64 0)))
+
+      ; Check if entire read range is covered by a single pending write segment
+      (let covered_by_snoop bool (bool false))
+      (if (var has_pending)
+        (then
+          (with_lock (field (var st) wp_rot_mtx) rot
+            (let n i64 (vec_len (field (var rot) pending_segments)))
+            (let i i64 (i64 0))
+            (while (and (not (var covered_by_snoop)) (lt (var i) (var n)))
+              (invariant (and (gte (var i) (i64 0)) (lte (var i) (var n))))
+              (decreases (sub (var n) (var i)))
+              (body
+                (if (lt (var i) (vec_len (field (var rot) pending_segments)))
+                  (then
+                    (let daddr u64 (field (arc_deref (vec_borrow (field (var rot) pending_segments) (var i))) data_addr))
+                    (if (neq (var daddr) (u64 0))
+                      (then
+                        (let seg_start i64 (atomic_load relaxed (field (arc_deref (vec_borrow (field (var rot) pending_segments) (var i))) file_offset)))
+                        (let is_s bool (neq (atomic_load acquire (field (arc_deref (vec_borrow (field (var rot) pending_segments) (var i))) is_sealed)) (u32 0)))
+                        (let seg_len u64 (atomic_load acquire (field (arc_deref (vec_borrow (field (var rot) pending_segments) (var i))) committed_bytes)))
+                        (if (var is_s)
+                          (then (set seg_len (atomic_load acquire (field (arc_deref (vec_borrow (field (var rot) pending_segments) (var i))) sealed_size))))
+                          (else))
+                        (if (and (lte (var seg_start) (var read_start))
+                                 (gte (call "conveyor_pipeline::fn:off_add" (var seg_start) (var seg_len))
+                                      (call "conveyor_pipeline::fn:off_add" (var read_start) (var count))))
+                          (then (set covered_by_snoop (bool true)))
+                          (else)))
+                      (else)))
+                  (else))
+                (set i (add (var i) (i64 1)))))))
+        (else))
+
+      ; Phase 1: Read from prefetched ReadSegment queue (unless 100% covered by snoop)
+      (let p1_err i32 (i32 0))
+      (if (not (var covered_by_snoop))
+        (then
+          (with_lock (field (var st) rp_mtx) rp
+            (if (neq (atomic_swap acq_rel (field (var st) rp_stale_flag) (u32 0)) (u32 0))
+              (then (expr (call "conveyor_pipeline::fn:rp_invalidate_locked" (var st) (var rp) (var read_start))))
+              (else))
+            (expr (call "conveyor_pipeline::fn:rp_maybe_adapt_locked" (var st) (var rp) (var read_start) (var count)))
+
+            (let iter i64 (i64 0))
+            (let max_iter i64 (i64 4611686018427387904))
+            (let keep bool (bool true))
+            (while (and (var keep)
+                        (and (lt (cast u64 (var total_read)) (var count))
+                        (and (eq (atomic_load relaxed (field (var st) rp_stop_flag)) (u32 0))
+                             (lt (var iter) (var max_iter)))))
+              (invariant (and (gte (var iter) (i64 0)) (lte (var iter) (var max_iter))))
+              (decreases (sub (var max_iter) (var iter)))
+              (body
+                (let step_rc i32 (call "conveyor_pipeline::fn:rp_step_front_locked" (var conv_raw) (var st) (var rp)))
+                (if (eq (var step_rc) (i32 -1))
+                  (then
+                    (let err i32 (call "conveyor_telemetry::fn:get_error" (arc_deref (field (var st) stats))))
+                    (if (neq (var err) (i32 0)) (then (set p1_err (var err))) (else))
+                    (set keep (bool false)))
+                  (else
+                    (if (eq (var step_rc) (i32 0))
+                      (then (condvar_wait (field (var st) rp_cv_consumer) (field (var st) rp_mtx)))
+                      (else
+                        (if (eq (var step_rc) (i32 1))
+                          (then
+                            (if (gt (vec_len (field (var rp) queue)) (i64 0))
+                              (then
+                                (let f_addr u64 (field (arc_deref (vec_borrow (field (var rp) queue) (i64 0))) data_addr))
+                                (let f_vb u64 (atomic_load relaxed (field (arc_deref (vec_borrow (field (var rp) queue) (i64 0))) valid_bytes)))
+                                (let f_cons u64 (atomic_load relaxed (field (arc_deref (vec_borrow (field (var rp) queue) (i64 0))) consumed_bytes)))
+                                (let avail u64 (sub (var f_vb) (var f_cons)))
+                                (let need u64 (sub (var count) (cast u64 (var total_read))))
+                                (let take u64 (var avail))
+                                (if (lt (var need) (var take)) (then (set take (var need))) (else))
+                                (expr (call "conveyor_pipeline::fn:safe_memcpy_raw"
+                                        (add (var buf_addr) (cast u64 (var total_read)))
+                                        (add (var f_addr) (var f_cons))
+                                        (var take)))
+                                (let new_cons u64 (add (var f_cons) (var take)))
+                                (atomic_store relaxed (field (arc_deref (vec_borrow (field (var rp) queue) (i64 0))) consumed_bytes) (var new_cons))
+                                (set total_read (call "conveyor_pipeline::fn:off_add" (var total_read) (var take)))
+                                (if (gte (var new_cons) (var f_vb))
+                                  (then
+                                    (let was_short bool (neq (atomic_load relaxed (field (arc_deref (vec_borrow (field (var rp) queue) (i64 0))) is_short)) (u32 0)))
+                                    (let rr (result (arc (struct "conveyor_segment::ReadSegment")) i32)
+                                         (vec_remove (field (var rp) queue) (i64 0)))
+                                    (match (var rr) (arm "Ok" _ ) (arm "Err" _ ))
+                                    (if (var was_short) (then (field_set rp last_pread_short (bool false))) (else)))
+                                  (else))
+                                (expr (call "conveyor_pipeline::fn:rp_recompute_queued_locked" (var rp)))
+                                (if (and (eq (atomic_load relaxed (field (var st) rp_eof_flag)) (u32 0))
+                                    (and (not (field (var rp) last_pread_short))
+                                         (lte (field (var rp) queued_bytes) (div (field (var rp) target_capacity) (u64 2)))))
+                                  (then (expr (call "conveyor_pipeline::fn:rp_dispatch_locked" (var conv_raw) (var st) (var rp))))
+                                  (else)))
+                              (else (set keep (bool false)))))
+                          (else))))))
+                (set iter (add (var iter) (i64 1)))))
+            (field_set rp last_read_end_offset (call "conveyor_pipeline::fn:off_add" (var read_start) (cast u64 (var total_read))))))
+        (else))
+
+      (if (neq (var p1_err) (i32 0))
+        (then
+          (os_errno_set (var p1_err))
+          (ret (i64 -1)))
+        (else))
+
+      (let phase1_read i64 (var total_read))
+
+      ; Phase 2: Snoop pending and active write segments in chronological order
+      (if (or (var has_pending) (gt (atomic_load acquire (field (var st) pending_segments_count)) (u64 0)))
+        (then
+          (with_lock (field (var st) wp_rot_mtx) rot
+            (if (gt (vec_len (field (var rot) active_seg)) (i64 0))
+              (then
+                (let a_daddr u64 (field (arc_deref (vec_borrow (field (var rot) active_seg) (i64 0))) data_addr))
+                (if (neq (var a_daddr) (u64 0))
+                  (then
+                    (let a_start i64 (atomic_load relaxed (field (arc_deref (vec_borrow (field (var rot) active_seg) (i64 0))) file_offset)))
+                    (let a_res u64 (atomic_load acquire (field (arc_deref (vec_borrow (field (var rot) active_seg) (i64 0))) reserved_cursor)))
+                    (let ov_s i64 (var read_start))
+                    (if (gt (var a_start) (var ov_s)) (then (set ov_s (var a_start))) (else))
+                    (let ov_e i64 (call "conveyor_pipeline::fn:off_add" (var read_start) (var count)))
+                    (let a_end i64 (call "conveyor_pipeline::fn:off_add" (var a_start) (var a_res)))
+                    (if (lt (var a_end) (var ov_e)) (then (set ov_e (var a_end))) (else))
+                    (if (and (lt (var ov_s) (var ov_e))
+                             (lt (atomic_load acquire (field (arc_deref (vec_borrow (field (var rot) active_seg) (i64 0))) committed_bytes)) (var a_res)))
+                      (then (expr (call "conveyor_pipeline::fn:wp_seal_active_locked" (var conv_raw) (var st) (var rot))))
+                      (else)))
+                  (else)))
+              (else))
+
+            (let n i64 (vec_len (field (var rot) pending_segments)))
+            (let i i64 (i64 0))
+            (while (lt (var i) (var n))
+              (invariant (and (gte (var i) (i64 0)) (lte (var i) (var n))))
+              (decreases (sub (var n) (var i)))
+              (body
+                (if (lt (var i) (vec_len (field (var rot) pending_segments)))
+                  (then
+                    (let seg_data u64 (field (arc_deref (vec_borrow (field (var rot) pending_segments) (var i))) data_addr))
+                    (if (neq (var seg_data) (u64 0))
+                      (then
+                        (let seg_start i64 (atomic_load relaxed (field (arc_deref (vec_borrow (field (var rot) pending_segments) (var i))) file_offset)))
+                        (let is_s bool (neq (atomic_load acquire (field (arc_deref (vec_borrow (field (var rot) pending_segments) (var i))) is_sealed)) (u32 0)))
+                        (let seg_len u64 (atomic_load acquire (field (arc_deref (vec_borrow (field (var rot) pending_segments) (var i))) committed_bytes)))
+                        (if (var is_s)
+                          (then (set seg_len (atomic_load acquire (field (arc_deref (vec_borrow (field (var rot) pending_segments) (var i))) sealed_size))))
+                          (else))
+                        (if (gt (var seg_len) (u64 0))
+                          (then
+                            (let ov_s i64 (var read_start))
+                            (if (gt (var seg_start) (var ov_s)) (then (set ov_s (var seg_start))) (else))
+                            (let ov_e i64 (call "conveyor_pipeline::fn:off_add" (var read_start) (var count)))
+                            (let seg_e i64 (call "conveyor_pipeline::fn:off_add" (var seg_start) (var seg_len)))
+                            (if (lt (var seg_e) (var ov_e)) (then (set ov_e (var seg_e))) (else))
+                            (if (lt (var ov_s) (var ov_e))
+                              (then
+                                (if (var is_s)
+                                  (then
+                                    (let y i64 (i64 0))
+                                    (let ymax i64 (i64 100000000))
+                                    (while (and (lt (atomic_load acquire (field (arc_deref (vec_borrow (field (var rot) pending_segments) (var i))) committed_bytes)) (var seg_len))
+                                                (lt (var y) (var ymax)))
+                                      (invariant (and (gte (var y) (i64 0)) (lte (var y) (var ymax))))
+                                      (decreases (sub (var ymax) (var y)))
+                                      (body
+                                        (thread_yield)
+                                        (set y (add (var y) (i64 1))))))
+                                  (else))
+                                (let d_off u64 (call "conveyor_pipeline::fn:off_diff_u64" (var ov_s) (var read_start)))
+                                (let s_off u64 (call "conveyor_pipeline::fn:off_diff_u64" (var ov_s) (var seg_start)))
+                                (let clen u64 (call "conveyor_pipeline::fn:off_diff_u64" (var ov_e) (var ov_s)))
+                                (expr (call "conveyor_pipeline::fn:safe_memcpy_raw"
+                                        (add (var buf_addr) (var d_off))
+                                        (add (var seg_data) (var s_off))
+                                        (var clen)))
+                                (let end_tr i64 (cast i64 (add (var d_off) (var clen))))
+                                (if (gt (var end_tr) (var total_read)) (then (set total_read (var end_tr))) (else)))
+                              (else)))
+                          (else)))
+                      (else)))
+                  (else))
+                (set i (add (var i) (i64 1)))))))
+        (else))
+
+      (if (gt (var total_read) (var phase1_read))
+        (then
+          (with_lock (field (var st) rp_mtx) rp
+            (let new_end i64 (call "conveyor_pipeline::fn:off_add" (var read_start) (cast u64 (var total_read))))
+            (if (and (var covered_by_snoop) (gt (vec_len (field (var rp) queue)) (i64 0)))
+              (then (expr (call "conveyor_pipeline::fn:rp_skip_bytes_locked" (var rp) (cast u64 (var total_read)))))
+              (else))
+            (if (and (eq (vec_len (field (var rp) queue)) (i64 0))
+                     (gt (var new_end) (atomic_load relaxed (field (var st) rp_head_in_storage))))
+              (then
+                (expr (call "conveyor_pipeline::fn:rp_invalidate_locked" (var st) (var rp) (var new_end)))
+                (field_set rp last_read_end_offset (var new_end)))
+              (else))))
+        (else))
+
+      (if (gt (var total_read) (i64 0))
+        (then
+          (let prev_r i64 (atomic_fetch_add relaxed (field (var st) current_read_offset) (var total_read)))
+          (atomic_store relaxed (field (var st) current_file_offset) (call "conveyor_pipeline::fn:off_add" (var prev_r) (cast u64 (var total_read)))))
+        (else))
+      (ret (var total_read))))
+
+  (fn "fn:conveyor_read" (name "conveyor_read") (export_c true) (vis public)
+    (params (conv (handle "Conveyor")) (buf (handle "RawBuf")) (count u64))
+    (ret i64)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (if (handle_is_null (var conv))
+        (then
+          (os_errno_set (i32 22))
+          (ret (i64 -1)))
+        (else))
+      (let conv_raw u64 (bitcast u64 (var conv)))
+      (let buf_addr u64 (bitcast u64 (var buf)))
+      (ret (call "fn:conveyor_read_impl"
+             (var conv_raw)
+             (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv))
+             (var buf_addr) (var count)))))
+
+  ; ==========================================================================
+  ; 7. conveyor_lseek(conveyor_t* conv, off_t offset, int whence) -> off_t
+  ; ==========================================================================
+
+  (fn "fn:conveyor_lseek_impl" (name "conveyor_lseek_impl") (vis private)
+    (params (conv_raw u64)
+            (st (ref (struct "conveyor_pipeline::ConveyorState")))
+            (offset i64)
+            (whence i32))
+    (ret i64)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (let cur_file i64 (atomic_load relaxed (field (var st) current_file_offset)))
+      (if (and (eq (var whence) (i32 1))
+          (and (eq (var offset) (i64 0))
+          (and (gte (var cur_file) (i64 0))
+          (and (eq (var cur_file) (atomic_load relaxed (field (var st) current_read_offset)))
+               (eq (atomic_load acquire (field (var st) write_epoch))
+                   (atomic_load relaxed (field (var st) read_buffer_write_epoch)))))))
+        (then (ret (var cur_file)))
+        (else))
+
+      (let new_off i64 (var offset))
+      (if (eq (var whence) (i32 0))
+        (then (set new_off (var offset)))
+        (else
+          (if (eq (var whence) (i32 1))
+            (then (set new_off (add (var cur_file) (var offset))))
+            (else
+              (if (eq (var whence) (i32 2))
+                (then
+                  (let sh (handle "StorageHandle") (bitcast (handle "StorageHandle") (field (var st) handle_addr)))
+                  (let storage_end i64 (call "conveyor_storage::fn:lseek_checked"
+                                         (field (var st) ops) (var sh) (i64 0) (i32 2)))
+                  (let active_end i64 (i64 0))
+                  (with_lock (field (var st) wp_rot_mtx) rot
+                    (if (gt (vec_len (field (var rot) active_seg)) (i64 0))
+                      (then
+                        (let rc u64 (atomic_load acquire (field (arc_deref (vec_borrow (field (var rot) active_seg) (i64 0))) reserved_cursor)))
+                        (let cap u64 (field (arc_deref (vec_borrow (field (var rot) active_seg) (i64 0))) capacity))
+                        (if (gt (var rc) (var cap)) (then (set rc (var cap))) (else))
+                        (let fo i64 (atomic_load relaxed (field (arc_deref (vec_borrow (field (var rot) active_seg) (i64 0))) file_offset)))
+                        (set active_end (add (var fo) (cast i64 (var rc)))))
+                      (else)))
+                  (let log_end i64 (var storage_end))
+                  (let mw i64 (atomic_load relaxed (field (var st) max_written_offset)))
+                  (if (gt (var mw) (var log_end)) (then (set log_end (var mw))) (else))
+                  (if (gt (var active_end) (var log_end)) (then (set log_end (var active_end))) (else))
+                  (set new_off (add (var log_end) (var offset))))
+                (else
+                  (os_errno_set (i32 22))
+                  (ret (i64 -1))))))))
+
+      (if (lt (var new_off) (i64 0))
+        (then
+          (os_errno_set (i32 22))
+          (ret (i64 -1)))
+        (else))
+
+      (if (and (eq (var new_off) (var cur_file))
+          (and (eq (var new_off) (atomic_load relaxed (field (var st) current_read_offset)))
+               (eq (atomic_load acquire (field (var st) write_epoch))
+                   (atomic_load relaxed (field (var st) read_buffer_write_epoch)))))
+        (then (ret (var new_off)))
+        (else))
+
+      ; Seal active write segment if write offset is moving
+      (if (neq (& (field (var st) flags) (i32 3)) (i32 0))
+        (then
+          (with_lock (field (var st) wp_rot_mtx) rot
+            (if (gt (vec_len (field (var rot) active_seg)) (i64 0))
+              (then
+                (let rc u64 (atomic_load relaxed (field (arc_deref (vec_borrow (field (var rot) active_seg) (i64 0))) reserved_cursor)))
+                (let cap u64 (field (arc_deref (vec_borrow (field (var rot) active_seg) (i64 0))) capacity))
+                (if (gt (var rc) (var cap)) (then (set rc (var cap))) (else))
+                (let fo i64 (atomic_load relaxed (field (arc_deref (vec_borrow (field (var rot) active_seg) (i64 0))) file_offset)))
+                (if (neq (add (var fo) (cast i64 (var rc))) (var new_off))
+                  (then (expr (call "conveyor_pipeline::fn:wp_seal_active_locked" (var conv_raw) (var st) (var rot))))
+                  (else)))
+              (else))))
+        (else))
+
+      (atomic_store relaxed (field (var st) current_file_offset) (var new_off))
+      (atomic_store relaxed (field (var st) current_read_offset) (var new_off))
+
+      (with_lock (field (var st) rp_mtx) rp
+        (let cur_we u64 (atomic_load acquire (field (var st) write_epoch)))
+        (if (and (eq (var cur_we) (atomic_load relaxed (field (var st) read_buffer_write_epoch)))
+            (and (eq (atomic_load acquire (field (var st) rp_stale_flag)) (u32 0))
+                 (call "conveyor_pipeline::fn:rp_try_seek_in_window_locked" (var conv_raw) (var st) (var rp) (var new_off))))
+          (then (ret (var new_off)))
+          (else))
+        (atomic_store relaxed (field (var st) rp_stale_flag) (u32 0))
+        (expr (call "conveyor_pipeline::fn:rp_invalidate_locked" (var st) (var rp) (var new_off)))
+        (atomic_store relaxed (field (var st) read_buffer_write_epoch) (var cur_we)))
+      (ret (var new_off))))
+
+  (fn "fn:conveyor_lseek" (name "conveyor_lseek") (export_c true) (vis public)
+    (params (conv (handle "Conveyor")) (offset i64) (whence i32))
+    (ret i64)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (if (handle_is_null (var conv))
+        (then
+          (os_errno_set (i32 22))
+          (ret (i64 -1)))
+        (else))
+      (let conv_raw u64 (bitcast u64 (var conv)))
+      (ret (call "fn:conveyor_lseek_impl"
+             (var conv_raw)
+             (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv))
+             (var offset) (var whence)))))
+
+  ; ==========================================================================
+  ; 8, 9, 10. conveyor_get_stats / conveyor_get_last_error / conveyor_clear_error
+  ; ==========================================================================
+
+  (fn "fn:conveyor_get_stats" (name "conveyor_get_stats") (export_c true) (vis public)
+    (params (conv (handle "Conveyor")) (stats_out (handle "StatsPtr")))
+    (ret i32)
+    (effects read_mem write_mem lock ffi)
+    (body
+      (if (or (handle_is_null (var conv)) (handle_is_null (var stats_out)))
+        (then (ret (i32 -1)))
+        (else))
+      (let snap (struct "conveyor_telemetry::TelemetrySnapshot")
+           (call "conveyor_telemetry::fn:snapshot_reset"
+             (arc_deref (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) stats))))
+      (expr (call "fn:write_stats_out" (raw_ptr_as_mut_slice (var stats_out) (i64 48)) (var snap)))
+      (ret (i32 0))))
+
+  (fn "fn:conveyor_get_last_error" (name "conveyor_get_last_error") (export_c true) (vis public)
+    (params (conv (handle "Conveyor")))
+    (ret i32)
+    (effects read_mem write_mem lock ffi)
+    (body
+      (if (handle_is_null (var conv))
+        (then
+          (os_errno_set (i32 22))
+          (ret (i32 -1)))
+        (else))
+      (ret (call "conveyor_telemetry::fn:get_error"
+             (arc_deref (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) stats))))))
+
+  (fn "fn:conveyor_clear_error" (name "conveyor_clear_error") (export_c true) (vis public)
+    (params (conv (handle "Conveyor")))
+    (ret i32)
+    (effects read_mem write_mem lock ffi)
+    (body
+      (if (handle_is_null (var conv)) (then (ret (i32 -1))) (else))
+      (expr (call "conveyor_telemetry::fn:clear_error"
+              (arc_deref (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) stats))))
+      (ret (i32 0))))
+
+  ; ==========================================================================
+  ; 11, 12, 13. Zero-Copy Segment Pool API:
+  ;             conveyor_get_buffer / conveyor_submit_buffer / conveyor_release_buffer
+  ; ==========================================================================
+
+  (fn "fn:conveyor_get_buffer" (name "conveyor_get_buffer") (export_c true) (vis public)
+    (params (conv (handle "Conveyor")) (size_out (handle "SizeOut")))
+    (ret (handle "RawBuf"))
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (if (handle_is_null (var conv)) (then (ret (handle_null "RawBuf"))) (else))
+      (let seg_holder (vec (arc (struct "conveyor_segment::WriteSegment")))
+           (vec_new (arc (struct "conveyor_segment::WriteSegment"))))
+      (with_lock (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) wp_rot_mtx) rot
+        (let p (result (arc (struct "conveyor_segment::WriteSegment")) i32)
+             (vec_pop (field (var rot) free_segments)))
+        (match (var p)
+          (arm "Ok" s
+            (let r (result i64 i32) (vec_push (var seg_holder) (var s)))
+            (match (var r) (arm "Ok" _ ) (arm "Err" _ )))
+          (arm "Err" _
+            (let a (result (arc (struct "conveyor_segment::WriteSegment")) i32)
+                 (call "conveyor_pipeline::fn:wp_try_alloc_segment"
+                   (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv))))
+            (match (var a)
+              (arm "Ok" s
+                (let r (result i64 i32) (vec_push (var seg_holder) (var s)))
+                (match (var r) (arm "Ok" _ ) (arm "Err" _ )))
+              (arm "Err" _ )))))
+      (let sp (result (arc (struct "conveyor_segment::WriteSegment")) i32) (vec_pop (var seg_holder)))
+      (match (var sp)
+        (arm "Err" _ (ret (handle_null "RawBuf")))
+        (arm "Ok" seg
+          (let cap u64 (field (arc_deref (var seg)) capacity))
+          (let addr u64 (field (arc_deref (var seg)) data_addr))
+          (if (not (handle_is_null (var size_out)))
+            (then (expr (call "fn:write_u64_out" (raw_ptr_as_mut_slice (var size_out) (i64 8)) (var cap))))
+            (else))
+          (expr (call "conveyor_segment::fn:write_seg_reset" (arc_deref (var seg)) (i64 0)))
+          (with_lock (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) wp_ext_mtx) ext
+            (let pr (result i64 i32) (vec_push (field (var ext) segments) (var seg)))
+            (match (var pr) (arm "Ok" _ ) (arm "Err" _ )))
+          (ret (bitcast (handle "RawBuf") (var addr)))))))
+
+  (fn "fn:pop_ext_seg_by_addr" (name "conveyor_pop_ext_seg_by_addr") (vis private)
+    (params (ext (mut_ref (struct "conveyor_pipeline::WpExtState"))) (target_addr u64))
+    (ret (result (arc (struct "conveyor_segment::WriteSegment")) i32))
+    (effects read_mem write_mem)
+    (body
+      (let n i64 (vec_len (field (var ext) segments)))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (and (gte (var i) (i64 0)) (lte (var i) (var n))))
+        (decreases (sub (var n) (var i)))
+        (body
+          (if (lt (var i) (vec_len (field (var ext) segments)))
+            (then
+              (if (eq (field (arc_deref (vec_borrow (field (var ext) segments) (var i))) data_addr) (var target_addr))
+                (then (ret (vec_remove (field (var ext) segments) (var i))))
+                (else)))
+            (else))
+          (set i (add (var i) (i64 1)))))
+      (ret (err (arc (struct "conveyor_segment::WriteSegment")) i32 (i32 -1)))))
+
+  (fn "fn:conveyor_submit_buffer" (name "conveyor_submit_buffer") (export_c true) (vis public)
+    (params (conv (handle "Conveyor")) (buf (handle "RawBuf")) (size u64) (offset i64))
+    (ret i64)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (if (or (handle_is_null (var conv)) (handle_is_null (var buf)))
+        (then
+          (os_errno_set (i32 22))
+          (ret (i64 -1)))
+        (else))
+      (let sticky i32 (call "conveyor_telemetry::fn:get_error"
+                        (arc_deref (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) stats))))
+      (if (neq (var sticky) (i32 0))
+        (then
+          (os_errno_set (var sticky))
+          (ret (i64 -1)))
+        (else))
+      (let conv_raw u64 (bitcast u64 (var conv)))
+      (let buf_addr u64 (bitcast u64 (var buf)))
+      (let seg_holder (vec (arc (struct "conveyor_segment::WriteSegment")))
+           (vec_new (arc (struct "conveyor_segment::WriteSegment"))))
+      (with_lock (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) wp_ext_mtx) ext
+        (let f (result (arc (struct "conveyor_segment::WriteSegment")) i32)
+             (call "fn:pop_ext_seg_by_addr" (var ext) (var buf_addr)))
+        (match (var f)
+          (arm "Ok" s
+            (let r (result i64 i32) (vec_push (var seg_holder) (var s)))
+            (match (var r) (arm "Ok" _ ) (arm "Err" _ )))
+          (arm "Err" _ )))
+      (if (eq (vec_len (var seg_holder)) (i64 0))
+        (then
+          (let ns (result (arc (struct "conveyor_segment::WriteSegment")) i32)
+               (call "conveyor_segment::fn:write_seg_new" (var buf_addr) (var size) (bool true) (bool false)))
+          (match (var ns)
+            (arm "Ok" s
+              (let r (result i64 i32) (vec_push (var seg_holder) (var s)))
+              (match (var r) (arm "Ok" _ ) (arm "Err" _ )))
+            (arm "Err" _
+              (os_errno_set (i32 12))
+              (ret (i64 -1)))))
+        (else))
+      (let sp (result (arc (struct "conveyor_segment::WriteSegment")) i32) (vec_pop (var seg_holder)))
+      (match (var sp)
+        (arm "Err" _
+          (os_errno_set (i32 12))
+          (ret (i64 -1)))
+        (arm "Ok" seg
+          (atomic_store relaxed (field (arc_deref (var seg)) file_offset) (var offset))
+          (atomic_store relaxed (field (arc_deref (var seg)) reserved_cursor) (var size))
+          (atomic_store relaxed (field (arc_deref (var seg)) sealed_size) (var size))
+          (atomic_store release (field (arc_deref (var seg)) committed_bytes) (var size))
+          (atomic_store relaxed (field (arc_deref (var seg)) active_writers) (u32 0))
+          (atomic_store release (field (arc_deref (var seg)) is_sealed) (u32 1))
+          (expr (call "conveyor_pipeline::fn:update_max_written"
+                  (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv))
+                  (add (var offset) (cast i64 (var size)))))
+          (let seg_c (arc (struct "conveyor_segment::WriteSegment")) (arc_clone (var seg)))
+          (with_lock (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) wp_rot_mtx) rot
+            (expr (atomic_fetch_add release (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) write_epoch) (u64 1)))
+            (let p (result i64 i32) (vec_push (field (var rot) pending_segments) (var seg_c)))
+            (match (var p)
+              (arm "Ok" _ (expr (atomic_fetch_add release (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) pending_segments_count) (u64 1))))
+              (arm "Err" _ )))
+          (expr (atomic_fetch_add acq_rel (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) wp_unqueued_sealed) (i32 1)))
+          (expr (call "conveyor_pipeline::fn:wp_enqueue_sealed"
+                  (var conv_raw)
+                  (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv))
+                  (var seg)))
+          (ret (cast i64 (var size)))))))
+
+  (fn "fn:conveyor_release_buffer" (name "conveyor_release_buffer") (export_c true) (vis public)
+    (params (conv (handle "Conveyor")) (buf (handle "RawBuf")))
+    (ret void)
+    (effects read_mem write_mem alloc lock ffi)
+    (body
+      (if (or (handle_is_null (var conv)) (handle_is_null (var buf))) (then (ret)) (else))
+      (let buf_addr u64 (bitcast u64 (var buf)))
+      (let seg_holder (vec (arc (struct "conveyor_segment::WriteSegment")))
+           (vec_new (arc (struct "conveyor_segment::WriteSegment"))))
+      (with_lock (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) wp_ext_mtx) ext
+        (let f (result (arc (struct "conveyor_segment::WriteSegment")) i32)
+             (call "fn:pop_ext_seg_by_addr" (var ext) (var buf_addr)))
+        (match (var f)
+          (arm "Ok" s
+            (let r (result i64 i32) (vec_push (var seg_holder) (var s)))
+            (match (var r) (arm "Ok" _ ) (arm "Err" _ )))
+          (arm "Err" _ )))
+      (let sp (result (arc (struct "conveyor_segment::WriteSegment")) i32) (vec_pop (var seg_holder)))
+      (match (var sp)
+        (arm "Ok" seg
+          (expr (call "conveyor_segment::fn:write_seg_reset" (arc_deref (var seg)) (i64 0)))
+          (with_lock (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) wp_rot_mtx) rot
+            (let p (result i64 i32) (vec_push (field (var rot) free_segments) (var seg)))
+            (match (var p) (arm "Ok" _ ) (arm "Err" _ ))
+            (condvar_notify_one (field (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv)) wp_free_cv))))
+        (arm "Err" _ ))
+      (ret)))
+
+  ; ==========================================================================
+  ; 14 & 15. Zero-Copy Pinned Read View API:
+  ;          conveyor_read_peek / conveyor_read_consume
+  ; ==========================================================================
+
+  (fn "fn:conveyor_read_peek_impl" (name "conveyor_read_peek_impl") (vis private)
+    (params (conv_raw u64)
+            (st (ref (struct "conveyor_pipeline::ConveyorState")))
+            (max_bytes u64)
+            (view_out (handle "ReadViewPtr")))
+    (ret i64)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (expr (call "fn:write_view_out" (raw_ptr_as_mut_slice (var view_out) (i64 24)) (u64 0) (u64 0) (u64 0)))
+      (if (eq (& (field (var st) flags) (i32 3)) (i32 1))
+        (then
+          (os_errno_set (i32 9))
+          (ret (i64 -1)))
+        (else))
+      (let sticky i32 (call "conveyor_telemetry::fn:get_error" (arc_deref (field (var st) stats))))
+      (if (neq (var sticky) (i32 0))
+        (then
+          (os_errno_set (var sticky))
+          (ret (i64 -1)))
+        (else))
+      (if (eq (var max_bytes) (u64 0)) (then (ret (i64 0))) (else))
+      (if (eq (field (var st) initial_read_capacity) (u64 0))
+        (then
+          (os_errno_set (i32 22))
+          (ret (i64 -1)))
+        (else))
+
+      (let read_start i64 (atomic_load relaxed (field (var st) current_read_offset)))
+      (let clamp_limit u64 (var max_bytes))
+
+      ; 1. Zero-copy snoop into pending write segments (reverse order = newest first)
+      (if (gt (atomic_load acquire (field (var st) pending_segments_count)) (u64 0))
+        (then
+          (with_lock (field (var st) wp_rot_mtx) rot
+            (let n i64 (vec_len (field (var rot) pending_segments)))
+            (let k i64 (i64 0))
+            (while (lt (var k) (var n))
+              (invariant (and (gte (var k) (i64 0)) (lte (var k) (var n))))
+              (decreases (sub (var n) (var k)))
+              (body
+                (let idx i64 (sub (sub (var n) (i64 1)) (var k)))
+                (if (and (gte (var idx) (i64 0)) (lt (var idx) (vec_len (field (var rot) pending_segments))))
+                  (then
+                    (let seg_data u64 (field (arc_deref (vec_borrow (field (var rot) pending_segments) (var idx))) data_addr))
+                    (if (neq (var seg_data) (u64 0))
+                      (then
+                        (let seg_start i64 (atomic_load relaxed (field (arc_deref (vec_borrow (field (var rot) pending_segments) (var idx))) file_offset)))
+                        (let is_s bool (neq (atomic_load acquire (field (arc_deref (vec_borrow (field (var rot) pending_segments) (var idx))) is_sealed)) (u32 0)))
+                        (let seg_len u64 (atomic_load acquire (field (arc_deref (vec_borrow (field (var rot) pending_segments) (var idx))) committed_bytes)))
+                        (if (var is_s)
+                          (then (set seg_len (atomic_load acquire (field (arc_deref (vec_borrow (field (var rot) pending_segments) (var idx))) sealed_size))))
+                          (else))
+                        (if (gt (var seg_len) (u64 0))
+                          (then
+                            (let seg_end i64 (call "conveyor_pipeline::fn:off_add" (var seg_start) (var seg_len)))
+                            (if (and (gte (var read_start) (var seg_start)) (lt (var read_start) (var seg_end)))
+                              (then
+                                (if (var is_s)
+                                  (then
+                                    (let y i64 (i64 0))
+                                    (let ymax i64 (i64 100000000))
+                                    (while (and (lt (atomic_load acquire (field (arc_deref (vec_borrow (field (var rot) pending_segments) (var idx))) committed_bytes)) (var seg_len))
+                                                (lt (var y) (var ymax)))
+                                      (invariant (and (gte (var y) (i64 0)) (lte (var y) (var ymax))))
+                                      (decreases (sub (var ymax) (var y)))
+                                      (body
+                                        (thread_yield)
+                                        (set y (add (var y) (i64 1))))))
+                                  (else))
+                                (let src_off u64 (call "conveyor_pipeline::fn:off_diff_u64" (var read_start) (var seg_start)))
+                                (let avail u64 (call "conveyor_pipeline::fn:off_diff_u64" (var seg_end) (var read_start)))
+                                (if (lt (var clamp_limit) (var avail)) (then (set avail (var clamp_limit))) (else))
+                                (let wv (vec (arc (struct "conveyor_segment::WriteSegment")))
+                                     (vec_new (arc (struct "conveyor_segment::WriteSegment"))))
+                                (let wc (arc (struct "conveyor_segment::WriteSegment"))
+                                     (arc_clone (vec_borrow (field (var rot) pending_segments) (var idx))))
+                                (let pr (result i64 i32) (vec_push (var wv) (var wc)))
+                                (match (var pr) (arm "Ok" _ ) (arm "Err" _ ))
+                                (let pin_init (struct "conveyor_pipeline::ReadViewPin")
+                                     (struct_init "conveyor_pipeline::ReadViewPin"
+                                       (vec_new (arc (struct "conveyor_segment::ReadSegment")))
+                                       (var wv) (var avail)))
+                                (let pin_res (result (arc (struct "conveyor_pipeline::ReadViewPin")) i32)
+                                     (arc_new (struct "conveyor_pipeline::ReadViewPin") (var pin_init)))
+                                (match (var pin_res)
+                                  (arm "Ok" pin_arc
+                                    (let pin_u64 u64 (bitcast u64 (arc_into_raw (var pin_arc) "ReadPinH")))
+                                    (expr (call "fn:write_view_out"
+                                            (raw_ptr_as_mut_slice (var view_out) (i64 24))
+                                            (add (var seg_data) (var src_off))
+                                            (var avail)
+                                            (var pin_u64)))
+                                    (ret (cast i64 (var avail))))
+                                  (arm "Err" _
+                                    (os_errno_set (i32 12))
+                                    (ret (i64 -1)))))
+                              (else
+                                (if (gt (var seg_start) (var read_start))
+                                  (then
+                                    (let dist u64 (call "conveyor_pipeline::fn:off_diff_u64" (var seg_start) (var read_start)))
+                                    (if (lt (var dist) (var clamp_limit)) (then (set clamp_limit (var dist))) (else)))
+                                  (else)))))
+                          (else)))
+                      (else)))
+                  (else))
+                (set k (add (var k) (i64 1)))))))
+        (else))
+
+      ; 2. Zero-copy pinned view into front prefetched ReadSegment
+      (let rp_err i32 (i32 0))
+      (let out_avail i64 (i64 0))
+      (with_lock (field (var st) rp_mtx) rp
+        (if (neq (atomic_swap acq_rel (field (var st) rp_stale_flag) (u32 0)) (u32 0))
+          (then (expr (call "conveyor_pipeline::fn:rp_invalidate_locked" (var st) (var rp) (var read_start))))
+          (else))
+        (if (eq (var read_start) (field (var rp) last_read_end_offset))
+          (then (field_set rp sequential_read_hits (add (field (var rp) sequential_read_hits) (u64 1))))
+          (else (field_set rp sequential_read_hits (u64 0))))
+
+        (let ready_ok bool (bool false))
+        (let w_iter i64 (i64 0))
+        (let w_max i64 (i64 4611686018427387904))
+        (let w_keep bool (bool true))
+        (while (and (var w_keep) (lt (var w_iter) (var w_max)))
+          (invariant (and (gte (var w_iter) (i64 0)) (lte (var w_iter) (var w_max))))
+          (decreases (sub (var w_max) (var w_iter)))
+          (body
+            (let sr i32 (call "conveyor_pipeline::fn:rp_step_front_locked" (var conv_raw) (var st) (var rp)))
+            (if (eq (var sr) (i32 1))
+              (then
+                (set ready_ok (bool true))
+                (set w_keep (bool false)))
+              (else
+                (if (eq (var sr) (i32 -1))
+                  (then (set w_keep (bool false)))
+                  (else
+                    (if (eq (var sr) (i32 0))
+                      (then (condvar_wait (field (var st) rp_cv_consumer) (field (var st) rp_mtx)))
+                      (else))))))
+            (set w_iter (add (var w_iter) (i64 1)))))
+
+        (if (not (var ready_ok))
+          (then
+            (let err i32 (call "conveyor_telemetry::fn:get_error" (arc_deref (field (var st) stats))))
+            (if (neq (var err) (i32 0)) (then (set rp_err (var err))) (else)))
+          (else
+            (if (gt (vec_len (field (var rp) queue)) (i64 0))
+              (then
+                (let f_addr u64 (field (arc_deref (vec_borrow (field (var rp) queue) (i64 0))) data_addr))
+                (let f_vb u64 (atomic_load relaxed (field (arc_deref (vec_borrow (field (var rp) queue) (i64 0))) valid_bytes)))
+                (let f_cons u64 (atomic_load relaxed (field (arc_deref (vec_borrow (field (var rp) queue) (i64 0))) consumed_bytes)))
+                (let avail u64 (sub (var f_vb) (var f_cons)))
+                (if (lt (var clamp_limit) (var avail)) (then (set avail (var clamp_limit))) (else))
+                (let rv (vec (arc (struct "conveyor_segment::ReadSegment")))
+                     (vec_new (arc (struct "conveyor_segment::ReadSegment"))))
+                (let rc (arc (struct "conveyor_segment::ReadSegment"))
+                     (arc_clone (vec_borrow (field (var rp) queue) (i64 0))))
+                (let pr (result i64 i32) (vec_push (var rv) (var rc)))
+                (match (var pr) (arm "Ok" _ ) (arm "Err" _ ))
+                (let pin_init (struct "conveyor_pipeline::ReadViewPin")
+                     (struct_init "conveyor_pipeline::ReadViewPin"
+                       (var rv)
+                       (vec_new (arc (struct "conveyor_segment::WriteSegment")))
+                       (var avail)))
+                (let pin_res (result (arc (struct "conveyor_pipeline::ReadViewPin")) i32)
+                     (arc_new (struct "conveyor_pipeline::ReadViewPin") (var pin_init)))
+                (match (var pin_res)
+                  (arm "Ok" pin_arc
+                    (let pin_u64 u64 (bitcast u64 (arc_into_raw (var pin_arc) "ReadPinH")))
+                    (expr (call "fn:write_view_out"
+                            (raw_ptr_as_mut_slice (var view_out) (i64 24))
+                            (add (var f_addr) (var f_cons))
+                            (var avail)
+                            (var pin_u64)))
+                    (set out_avail (cast i64 (var avail))))
+                  (arm "Err" _ (set rp_err (i32 12)))))
+              (else)))))
+      (if (neq (var rp_err) (i32 0))
+        (then
+          (os_errno_set (var rp_err))
+          (ret (i64 -1)))
+        (else (ret (var out_avail))))))
+
+  (fn "fn:conveyor_read_peek" (name "conveyor_read_peek") (export_c true) (vis public)
+    (params (conv (handle "Conveyor")) (max_bytes u64) (view_out (handle "ReadViewPtr")))
+    (ret i64)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (if (or (handle_is_null (var conv)) (handle_is_null (var view_out)))
+        (then
+          (os_errno_set (i32 22))
+          (ret (i64 -1)))
+        (else))
+      (let conv_raw u64 (bitcast u64 (var conv)))
+      (ret (call "fn:conveyor_read_peek_impl"
+             (var conv_raw)
+             (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv))
+             (var max_bytes) (var view_out)))))
+
+  (fn "fn:conveyor_read_consume_impl" (name "conveyor_read_consume_impl") (vis private)
+    (params (conv_raw u64)
+            (st (ref (struct "conveyor_pipeline::ConveyorState")))
+            (view_ptr (handle "ReadViewPtr"))
+            (bytes_in u64))
+    (ret i32)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (let pin_u64 u64 (call "fn:read_view_pin" (raw_ptr_as_slice (var view_ptr) (i64 24))))
+      (expr (call "fn:write_view_out" (raw_ptr_as_mut_slice (var view_ptr) (i64 24)) (u64 0) (u64 0) (u64 0)))
+      (if (eq (var pin_u64) (u64 0)) (then (ret (i32 0))) (else))
+
+      ; Reclaim Arc<ReadViewPin> -> automatically unpins on return!
+      (let pin_arc (arc (struct "conveyor_pipeline::ReadViewPin"))
+           (arc_from_raw (struct "conveyor_pipeline::ReadViewPin") (bitcast (handle "ReadPinH") (var pin_u64))))
+      (let consumed u64 (var bytes_in))
+      (let max_sz u64 (field (arc_deref (var pin_arc)) max_size))
+      (if (gt (var consumed) (var max_sz)) (then (set consumed (var max_sz))) (else))
+      (let read_start i64 (atomic_load relaxed (field (var st) current_read_offset)))
+
+      (if (gt (vec_len (field (arc_deref (var pin_arc)) read_seg)) (i64 0))
+        (then
+          (if (gt (var consumed) (u64 0))
+            (then
+              (let pin_addr u64 (field (arc_deref (vec_borrow (field (arc_deref (var pin_arc)) read_seg) (i64 0))) data_addr))
+              (with_lock (field (var st) rp_mtx) rp
+                (if (gt (vec_len (field (var rp) queue)) (i64 0))
+                  (then
+                    (let f_addr u64 (field (arc_deref (vec_borrow (field (var rp) queue) (i64 0))) data_addr))
+                    (if (eq (var f_addr) (var pin_addr))
+                      (then
+                        (let cur_c u64 (atomic_load relaxed (field (arc_deref (vec_borrow (field (var rp) queue) (i64 0))) consumed_bytes)))
+                        (let new_c u64 (add (var cur_c) (var consumed)))
+                        (atomic_store relaxed (field (arc_deref (vec_borrow (field (var rp) queue) (i64 0))) consumed_bytes) (var new_c))
+                        (let f_vb u64 (atomic_load relaxed (field (arc_deref (vec_borrow (field (var rp) queue) (i64 0))) valid_bytes)))
+                        (if (gte (var new_c) (var f_vb))
+                          (then
+                            (let was_short bool (neq (atomic_load relaxed (field (arc_deref (vec_borrow (field (var rp) queue) (i64 0))) is_short)) (u32 0)))
+                            (let rr (result (arc (struct "conveyor_segment::ReadSegment")) i32)
+                                 (vec_remove (field (var rp) queue) (i64 0)))
+                            (match (var rr) (arm "Ok" _ ) (arm "Err" _ ))
+                            (if (var was_short) (then (field_set rp last_pread_short (bool false))) (else)))
+                          (else))
+                        (expr (call "conveyor_pipeline::fn:rp_recompute_queued_locked" (var rp)))
+                        (field_set rp last_read_end_offset (add (var read_start) (cast i64 (var consumed))))
+                        (if (and (eq (atomic_load relaxed (field (var st) rp_eof_flag)) (u32 0))
+                            (and (not (field (var rp) last_pread_short))
+                                 (lte (field (var rp) queued_bytes) (div (field (var rp) target_capacity) (u64 2)))))
+                          (then (expr (call "conveyor_pipeline::fn:rp_dispatch_locked" (var conv_raw) (var st) (var rp))))
+                          (else)))
+                      (else)))
+                  (else))))
+            (else)))
+        (else
+          (if (and (gt (vec_len (field (arc_deref (var pin_arc)) write_seg)) (i64 0))
+                   (gt (var consumed) (u64 0)))
+            (then
+              (with_lock (field (var st) rp_mtx) rp
+                (let new_end i64 (add (var read_start) (cast i64 (var consumed))))
+                (if (gt (vec_len (field (var rp) queue)) (i64 0))
+                  (then (expr (call "conveyor_pipeline::fn:rp_skip_bytes_locked" (var rp) (var consumed))))
+                  (else))
+                (if (and (eq (vec_len (field (var rp) queue)) (i64 0))
+                         (gt (var new_end) (atomic_load relaxed (field (var st) rp_head_in_storage))))
+                  (then
+                    (expr (call "conveyor_pipeline::fn:rp_invalidate_locked" (var st) (var rp) (var new_end)))
+                    (field_set rp last_read_end_offset (var new_end)))
+                  (else))))
+            (else))))
+
+      (if (gt (var consumed) (u64 0))
+        (then
+          (let prev_r i64 (atomic_fetch_add relaxed (field (var st) current_read_offset) (cast i64 (var consumed))))
+          (atomic_store relaxed (field (var st) current_file_offset) (add (var prev_r) (cast i64 (var consumed)))))
+        (else))
+      (ret (i32 0))))
+
+  (fn "fn:conveyor_read_consume" (name "conveyor_read_consume") (export_c true) (vis public)
+    (params (conv (handle "Conveyor")) (view_ptr (handle "ReadViewPtr")) (bytes_consumed u64))
+    (ret i32)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (if (or (handle_is_null (var conv)) (handle_is_null (var view_ptr)))
+        (then
+          (os_errno_set (i32 22))
+          (ret (i32 -1)))
+        (else))
+      (let conv_raw u64 (bitcast u64 (var conv)))
+      (ret (call "fn:conveyor_read_consume_impl"
+             (var conv_raw)
+             (arc_borrow_raw (struct "conveyor_pipeline::ConveyorState") (var conv))
+             (var view_ptr) (var bytes_consumed)))))
+)

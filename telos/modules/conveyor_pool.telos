@@ -1,11 +1,29 @@
 (module "conveyor_pool"
-  (ir_version 7)
+  (ir_version 9)
+
+  (import "conveyor_threadpool")
 
   ; Linear must-consume pinned read-view token: callers cannot drop or leak
   ; without passing it through an explicit release/consume path.
   (struct "LinearReadView" (vis public) (linear true)
     (field size i64)
     (field pin (linear_handle "ConveyorPinHandle")))
+
+  ; Lock-sharded per-size-class bucket (64 KiB .. 128 MiB, 12 power-of-2 buckets)
+  (struct "SlabBucket" (vis private) (align 64)
+    (field mtx (mutex (vec u64))))
+
+  (struct "FallbackBin" (vis private)
+    (field slab_size u64)
+    (field ptrs (vec u64)))
+
+  (struct "BufferPoolState" (vis private) (align 64)
+    (field buckets (vec (struct "SlabBucket")))
+    (field fallback_mtx (mutex (vec (struct "FallbackBin"))))
+    (field cached_bytes (atomic u64) (align 64)))
+
+  ; Process-wide persistent shared BufferPool singleton (opaque Arc<BufferPoolState> as u64)
+  (global "g:shared_pool" "g_conveyor_shared_pool" (atomic u64) (u64 0))
 
   (fn "fn:pool_bucket_index" (name "conveyor_pool_bucket_index") (export_c true) (vis public)
     (params (size u64))
@@ -88,4 +106,373 @@
     (effects pure)
     (body
       (ret (field (var v) pin))))
+
+  ; Page-touch helper for parallel/sequential prefaulting (Z3-proved slice bounds!)
+  (fn "fn:prefault_pages_slice" (name "conveyor_pool_prefault_pages_slice") (vis private)
+    (params (sl (mut_slice u8)) (begin_page i64) (end_page i64))
+    (ret void)
+    (effects read_mem write_mem)
+    (requires
+      (and (gte (var begin_page) (i64 0))
+      (and (lte (var begin_page) (var end_page))
+      (and (lte (var end_page) (i64 268435456))
+           (lte (mul (var end_page) (i64 4096)) (slice_len (var sl)))))))
+    (body
+      (let p i64 (var begin_page))
+      (while (lt (var p) (var end_page))
+        (invariant (and (gte (var p) (var begin_page)) (lte (var p) (var end_page))))
+        (decreases (sub (var end_page) (var p)))
+        (body
+          (slice_set sl (mul (var p) (i64 4096)) (cast u8 (i32 0)))
+          (set p (add (var p) (i64 1)))))
+      (ret)))
+
+  (fn "fn:prefault_worker" (name "conveyor_pool_prefault_worker") (vis private)
+    (params (raw_addr u64) (begin_u u64) (end_u u64))
+    (ret void)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (if (or (eq (var raw_addr) (u64 0)) (or (gte (var begin_u) (var end_u)) (gt (var end_u) (u64 268435456))))
+        (then (ret))
+        (else))
+      (let bp i64 (cast i64 (var begin_u)))
+      (let ep i64 (cast i64 (var end_u)))
+      (let total_bytes i64 (mul (var ep) (i64 4096)))
+      (let h (handle "RawBuf") (bitcast (handle "RawBuf") (var raw_addr)))
+      (expr (call "fn:prefault_pages_slice"
+              (raw_ptr_as_mut_slice (var h) (var total_bytes))
+              (var bp) (var ep)))
+      (ret)))
+
+  (fn "fn:prefault_slab" (name "conveyor_pool_prefault_slab") (vis private)
+    (params (raw_addr u64) (size u64))
+    (ret void)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (if (or (eq (var raw_addr) (u64 0)) (lt (var size) (u64 4096)))
+        (then (ret))
+        (else))
+      (let num_pages u64 (div (var size) (u64 4096)))
+      (if (or (eq (var num_pages) (u64 0)) (gt (var num_pages) (u64 268435456)))
+        (then (ret))
+        (else))
+      (if (gte (var size) (u64 1048576))
+        (then
+          (let tp u64 (call "conveyor_threadpool::fn:tp_get_shared"))
+          (if (neq (var tp) (u64 0))
+            (then
+              (expr (call "conveyor_threadpool::fn:tp_parallel_for"
+                      (var tp) (u64 0) (var num_pages)
+                      (fn_addr "fn:prefault_worker") (var raw_addr)))
+              (ret))
+            (else)))
+        (else))
+      (expr (call "fn:prefault_worker" (var raw_addr) (u64 0) (var num_pages)))
+      (ret)))
+
+  (fn "fn:pool_get_instance" (name "conveyor_pool_get_instance") (vis private)
+    (params)
+    (ret u64)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (let cur u64 (atomic_load acquire (var g_conveyor_shared_pool)))
+      (if (neq (var cur) (u64 0))
+        (then (ret (var cur)))
+        (else))
+      (let bvec (vec (struct "SlabBucket")) (vec_new (struct "SlabBucket")))
+      (let i i64 (i64 0))
+      (while (lt (var i) (i64 12))
+        (invariant (and (gte (var i) (i64 0)) (lte (var i) (i64 12))))
+        (decreases (sub (i64 12) (var i)))
+        (body
+          (let sb (struct "SlabBucket")
+               (struct_init "SlabBucket" (mutex_new (vec u64) (vec_new u64))))
+          (let pr (result i64 i32) (vec_push (var bvec) (var sb)))
+          (match (var pr)
+            (arm "Ok" _ )
+            (arm "Err" _ ))
+          (set i (add (var i) (i64 1)))))
+      (let st_init (struct "BufferPoolState")
+           (struct_init "BufferPoolState"
+             (var bvec)
+             (mutex_new (vec (struct "FallbackBin")) (vec_new (struct "FallbackBin")))
+             (atomic_new u64 (u64 0))))
+      (let ar (result (arc (struct "BufferPoolState")) i32)
+           (arc_new (struct "BufferPoolState") (var st_init)))
+      (match (var ar)
+        (arm "Ok" a
+          (let rh (handle "BufPoolH") (arc_into_raw (var a) "BufPoolH"))
+          (let created u64 (bitcast u64 (var rh)))
+          (if (atomic_cas acq_rel acquire (var g_conveyor_shared_pool) (u64 0) (var created))
+            (then (ret (var created)))
+            (else
+              (let loser (arc (struct "BufferPoolState"))
+                   (arc_from_raw (struct "BufferPoolState") (bitcast (handle "BufPoolH") (var created))))
+              (ret (atomic_load acquire (var g_conveyor_shared_pool))))))
+        (arm "Err" _
+          (ret (u64 0))))))
+
+  (fn "fn:pool_acquire_from_state" (name "conveyor_pool_acquire_from_state") (vis private)
+    (params (st (ref (struct "BufferPoolState"))) (size u64))
+    (ret u64)
+    (effects read_mem write_mem alloc lock)
+    (body
+      (let idx i32 (call "fn:pool_bucket_index" (var size)))
+      (let found u64 (u64 0))
+      (if (gte (var idx) (i32 0))
+        (then
+          (let bidx i64 (cast i64 (var idx)))
+          (if (and (gte (var bidx) (i64 0)) (lt (var bidx) (vec_len (field (var st) buckets))))
+            (then
+              (with_lock (field (vec_borrow (field (var st) buckets) (var bidx)) mtx) v
+                (let r (result u64 i32) (vec_pop (var v)))
+                (match (var r)
+                  (arm "Ok" p (set found (var p)))
+                  (arm "Err" _ ))))
+            (else)))
+        (else
+          (with_lock (field (var st) fallback_mtx) bins
+            (let n i64 (vec_len (var bins)))
+            (let i i64 (i64 0))
+            (while (and (eq (var found) (u64 0)) (lt (var i) (var n)))
+              (invariant (and (gte (var i) (i64 0)) (lte (var i) (var n))))
+              (decreases (sub (var n) (var i)))
+              (body
+                (if (lt (var i) (vec_len (var bins)))
+                  (then
+                    (if (eq (field (vec_borrow (var bins) (var i)) slab_size) (var size))
+                      (then
+                        (let r (result u64 i32) (vec_pop (field (vec_borrow_mut (var bins) (var i)) ptrs)))
+                        (match (var r)
+                          (arm "Ok" p (set found (var p)))
+                          (arm "Err" _ )))
+                      (else)))
+                  (else))
+                (set i (add (var i) (i64 1))))))))
+      (if (neq (var found) (u64 0))
+        (then (expr (atomic_fetch_sub relaxed (field (var st) cached_bytes) (var size))))
+        (else))
+      (ret (var found))))
+
+  (fn "fn:pool_acquire" (name "conveyor_pool_acquire") (export_c true) (vis public)
+    (params (req_size u64) (req_align u64))
+    (ret u64)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (let size u64 (var req_size))
+      (if (eq (var size) (u64 0)) (then (set size (u64 1))) (else))
+      (let al u64 (var req_align))
+      (if (lt (var al) (u64 8)) (then (set al (u64 8))) (else))
+
+      (if (gte (var size) (u64 65536))
+        (then
+          (let inst u64 (call "fn:pool_get_instance"))
+          (if (neq (var inst) (u64 0))
+            (then
+              (let h (handle "BufPoolH") (bitcast (handle "BufPoolH") (var inst)))
+              (let cached u64 (call "fn:pool_acquire_from_state"
+                                (arc_borrow_raw (struct "BufferPoolState") (var h))
+                                (var size)))
+              (if (neq (var cached) (u64 0))
+                (then (ret (var cached)))
+                (else)))
+            (else)))
+        (else))
+
+      (let raw (handle "RawBuf") (aligned_alloc_bytes (var al) (var size)))
+      (if (handle_is_null (var raw))
+        (then (ret (u64 0)))
+        (else))
+      (let addr u64 (bitcast u64 (var raw)))
+      (expr (call "fn:prefault_slab" (var addr) (var size)))
+      (ret (var addr))))
+
+  (fn "fn:pool_release_to_state" (name "conveyor_pool_release_to_state") (vis private)
+    (params (st (ref (struct "BufferPoolState"))) (ptr u64) (size u64))
+    (ret bool)
+    (effects read_mem write_mem alloc lock)
+    (body
+      (let max_cached u64 (u64 1073741824))
+      (let reserved bool (bool false))
+      (let tries i32 (i32 0))
+      (let cur u64 (atomic_load relaxed (field (var st) cached_bytes)))
+      (while (and (not (var reserved)) (and (lt (var tries) (i32 64)) (lte (var size) (var max_cached))))
+        (invariant (and (gte (var tries) (i32 0)) (lte (var tries) (i32 64))))
+        (decreases (sub (i32 64) (var tries)))
+        (body
+          (if (lte (var cur) (sub (var max_cached) (var size)))
+            (then
+              (if (atomic_cas relaxed relaxed (field (var st) cached_bytes) (var cur) (add (var cur) (var size)))
+                (then
+                  (set reserved (bool true))
+                  (set tries (i32 64)))
+                (else
+                  (set cur (atomic_load relaxed (field (var st) cached_bytes)))
+                  (set tries (add (var tries) (i32 1))))))
+            (else
+              (set tries (i32 64))))))
+      (if (not (var reserved))
+        (then (ret (bool false)))
+        (else))
+
+      (let idx i32 (call "fn:pool_bucket_index" (var size)))
+      (let stored bool (bool false))
+      (if (gte (var idx) (i32 0))
+        (then
+          (let bidx i64 (cast i64 (var idx)))
+          (if (and (gte (var bidx) (i64 0)) (lt (var bidx) (vec_len (field (var st) buckets))))
+            (then
+              (with_lock (field (vec_borrow (field (var st) buckets) (var bidx)) mtx) v
+                (let pr (result i64 i32) (vec_push (var v) (var ptr)))
+                (match (var pr)
+                  (arm "Ok" _ (set stored (bool true)))
+                  (arm "Err" _ ))))
+            (else)))
+        (else
+          (with_lock (field (var st) fallback_mtx) bins
+            (let n i64 (vec_len (var bins)))
+            (let i i64 (i64 0))
+            (let matched bool (bool false))
+            (while (and (not (var matched)) (lt (var i) (var n)))
+              (invariant (and (gte (var i) (i64 0)) (lte (var i) (var n))))
+              (decreases (sub (var n) (var i)))
+              (body
+                (if (lt (var i) (vec_len (var bins)))
+                  (then
+                    (if (eq (field (vec_borrow (var bins) (var i)) slab_size) (var size))
+                      (then
+                        (set matched (bool true))
+                        (let pr (result i64 i32) (vec_push (field (vec_borrow_mut (var bins) (var i)) ptrs) (var ptr)))
+                        (match (var pr)
+                          (arm "Ok" _ (set stored (bool true)))
+                          (arm "Err" _ )))
+                      (else)))
+                  (else))
+                (set i (add (var i) (i64 1)))))
+            (if (not (var matched))
+              (then
+                (let pv (vec u64) (vec_new u64))
+                (let p0 (result i64 i32) (vec_push (var pv) (var ptr)))
+                (match (var p0)
+                  (arm "Ok" _
+                    (let fb (struct "FallbackBin") (struct_init "FallbackBin" (var size) (var pv)))
+                    (let p1 (result i64 i32) (vec_push (var bins) (var fb)))
+                    (match (var p1)
+                      (arm "Ok" _ (set stored (bool true)))
+                      (arm "Err" _ )))
+                  (arm "Err" _ )))
+              (else)))))
+      (if (not (var stored))
+        (then (expr (atomic_fetch_sub relaxed (field (var st) cached_bytes) (var size))))
+        (else))
+      (ret (var stored))))
+
+  (fn "fn:pool_release" (name "conveyor_pool_release") (export_c true) (vis public)
+    (params (ptr u64) (size u64))
+    (ret void)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (if (eq (var ptr) (u64 0))
+        (then (ret))
+        (else))
+      (if (gte (var size) (u64 65536))
+        (then
+          (let inst u64 (call "fn:pool_get_instance"))
+          (if (neq (var inst) (u64 0))
+            (then
+              (let h (handle "BufPoolH") (bitcast (handle "BufPoolH") (var inst)))
+              (if (call "fn:pool_release_to_state"
+                    (arc_borrow_raw (struct "BufferPoolState") (var h))
+                    (var ptr) (var size))
+                (then (ret))
+                (else)))
+            (else)))
+        (else))
+      (aligned_free_bytes (bitcast (handle "RawBuf") (var ptr)))
+      (ret)))
+
+  (fn "fn:pool_count_existing" (name "conveyor_pool_count_existing") (vis private)
+    (params (st (ref (struct "BufferPoolState"))) (chunk_size u64))
+    (ret u64)
+    (effects read_mem write_mem lock)
+    (body
+      (let idx i32 (call "fn:pool_bucket_index" (var chunk_size)))
+      (let existing u64 (u64 0))
+      (if (gte (var idx) (i32 0))
+        (then
+          (let bidx i64 (cast i64 (var idx)))
+          (if (and (gte (var bidx) (i64 0)) (lt (var bidx) (vec_len (field (var st) buckets))))
+            (then
+              (with_lock (field (vec_borrow (field (var st) buckets) (var bidx)) mtx) v
+                (set existing (cast u64 (vec_len (var v))))))
+            (else)))
+        (else
+          (with_lock (field (var st) fallback_mtx) bins
+            (let n i64 (vec_len (var bins)))
+            (let i i64 (i64 0))
+            (while (lt (var i) (var n))
+              (invariant (and (gte (var i) (i64 0)) (lte (var i) (var n))))
+              (decreases (sub (var n) (var i)))
+              (body
+                (if (lt (var i) (vec_len (var bins)))
+                  (then
+                    (if (eq (field (vec_borrow (var bins) (var i)) slab_size) (var chunk_size))
+                      (then (set existing (cast u64 (vec_len (field (vec_borrow (var bins) (var i)) ptrs)))))
+                      (else)))
+                  (else))
+                (set i (add (var i) (i64 1))))))))
+      (ret (var existing))))
+
+  (fn "fn:pool_prewarm" (name "conveyor_pool_prewarm") (export_c true) (vis public)
+    (params (total_bytes u64) (chunk_size u64) (align u64))
+    (ret void)
+    (effects read_mem write_mem alloc lock io thread ffi)
+    (body
+      (if (lt (var chunk_size) (u64 1048576))
+        (then (ret))
+        (else))
+      (let target u64 (var total_bytes))
+      (if (gt (var target) (u64 1073741824))
+        (then (set target (u64 1073741824)))
+        (else))
+      (let count u64 (div (var target) (var chunk_size)))
+      (let inst u64 (call "fn:pool_get_instance"))
+      (if (eq (var inst) (u64 0)) (then (ret)) (else))
+      (let h (handle "BufPoolH") (bitcast (handle "BufPoolH") (var inst)))
+      (let existing u64 (call "fn:pool_count_existing"
+                          (arc_borrow_raw (struct "BufferPoolState") (var h))
+                          (var chunk_size)))
+      (if (gte (var existing) (var count)) (then (ret)) (else))
+      (let need u64 (sub (var count) (var existing)))
+      (if (gt (var need) (u64 1024)) (then (set need (u64 1024))) (else))
+
+      (let held (vec u64) (vec_new u64))
+      (let i u64 (u64 0))
+      (while (lt (var i) (var need))
+        (invariant (and (lte (var i) (var need)) (lte (var need) (u64 1024))))
+        (decreases (sub (cast i64 (var need)) (cast i64 (var i))))
+        (body
+          (let p u64 (call "fn:pool_acquire" (var chunk_size) (var align)))
+          (if (neq (var p) (u64 0))
+            (then
+              (let pr (result i64 i32) (vec_push (var held) (var p)))
+              (match (var pr)
+                (arm "Ok" _ )
+                (arm "Err" _ (expr (call "fn:pool_release" (var p) (var chunk_size))))))
+            (else))
+          (set i (add (var i) (u64 1)))))
+
+      (let done bool (bool false))
+      (let j i64 (i64 0))
+      (let jmax i64 (i64 1024))
+      (while (and (not (var done)) (lt (var j) (var jmax)))
+        (invariant (and (gte (var j) (i64 0)) (lte (var j) (var jmax))))
+        (decreases (sub (var jmax) (var j)))
+        (body
+          (let r (result u64 i32) (vec_pop (var held)))
+          (match (var r)
+            (arm "Ok" p (expr (call "fn:pool_release" (var p) (var chunk_size))))
+            (arm "Err" _ (set done (bool true))))
+          (set j (add (var j) (i64 1)))))
+      (ret)))
 )
