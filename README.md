@@ -36,25 +36,39 @@ The metrics below were measured on a Release build (`-O3`) running solo sequenti
 
 *Benchmarks: `conveyor_benchmark`, `conveyor_read_benchmark`, `conveyor_mixed_benchmark`, `conveyor_multi_benchmark`.*
 
-## Architecture
+## Architecture & Pure-Telos Verified Runtime (`telos` Branch)
 
-`ConveyorImpl` is structured as a thin facade composing focused, testable internal pipelines:
+On the `telos` branch, **`libconveyor` runs on a 100% pure-Telos verified runtime** (**zero C++ core runtime code**), compiled via [Project Telos](https://github.com/jasoncoposky/project_telos) (`telos ws build --lto -O3`) into a C-ABI static library (`libconveyor_telos.a`) with full C11 ([conveyor.h](include/libconveyor/conveyor.h)) and C++20 RAII ([conveyor_modern.hpp](include/libconveyor/conveyor_modern.hpp)) API compatibility.
 
-1. **`WritePipeline` ([write_pipeline.hpp](include/libconveyor/detail/write_pipeline.hpp))**: Lock-free fast-path atomic reservation (`Segment`), cache-line-aligned cursors, FIFO snoop registry, condition-variable idle auto-flush, and multi-worker parallel `pwrite` flushing (up to 16 workers for large chunks).
-2. **`ReadPipeline` ([read_pipeline.hpp](include/libconveyor/detail/read_pipeline.hpp))**: Multi-worker parallel `pread` prefetching over pooled `ReadSegment`s, `KalmanBdpController` adaptive sizing, gap-free short-read/EOF handling, and in-window `lseek` cursor advancement.
-3. **`BufferPool` ([buffer_pool.hpp](include/libconveyor/detail/buffer_pool.hpp))**: Lock-sharded aligned slab allocator with parallel pre-faulting (`>= 1 MiB`) shared across read segments, write segments, and external zero-copy buffers.
-4. **`Telemetry` ([telemetry.hpp](include/libconveyor/detail/telemetry.hpp))**: Lock-free atomic window counters and persistent sticky error propagation (`conveyor_get_last_error` / `conveyor_clear_error`).
+The Telos workspace ([telos/telos.workspace.json](telos/telos.workspace.json)) consists of **9 Z3-verified Telos modules** with static bounds, overflow, lifetime, and concurrency verification:
+
+| Module | File | Responsibility |
+| :--- | :--- | :--- |
+| **`conveyor_ring`** | [telos/modules/conveyor_ring.telos](telos/modules/conveyor_ring.telos) | Lock-free ring / cursor arithmetic and bounds-verified slot indexing |
+| **`conveyor_kalman`** | [telos/modules/conveyor_kalman.telos](telos/modules/conveyor_kalman.telos) | Kalman BDP throughput/latency estimator & power-of-2 bucket hysteresis controller |
+| **`conveyor_segment`** | [telos/modules/conveyor_segment.telos](telos/modules/conveyor_segment.telos) | Zero-copy read/write segment state, atomic write reservation, and refcount pinning |
+| **`conveyor_threadpool`** | [telos/modules/conveyor_threadpool.telos](telos/modules/conveyor_threadpool.telos) | Persistent worker thread pool (`mutex`, `condvar`, `arc`, `vec`, `spawn`/`join`) for parallel `pread`/`pwrite` & page pre-faulting |
+| **`conveyor_pool`** | [telos/modules/conveyor_pool.telos](telos/modules/conveyor_pool.telos) | Lock-sharded power-of-2 aligned slab `BufferPool` (`64 KiB`–`128 MiB` buckets + exact-size fallback) |
+| **`conveyor_storage`** | [telos/modules/conveyor_storage.telos](telos/modules/conveyor_storage.telos) | Storage backend `fn_ptr` vtable dispatch (`pread`/`pwrite`/`ftruncate`/`fsync` + `errno` propagation) |
+| **`conveyor_telemetry`** | [telos/modules/conveyor_telemetry.telos](telos/modules/conveyor_telemetry.telos) | Lock-free atomic telemetry counters and sticky error propagation (`conveyor_get_last_error` / `conveyor_clear_error`) |
+| **`conveyor_pipeline`** | [telos/modules/conveyor_pipeline.telos](telos/modules/conveyor_pipeline.telos) | Full `ReadPipeline` + `WritePipeline` coordination, snoop registry, parallel flushing, and `lseek` window handling |
+| **`conveyor_api`** | [telos/modules/conveyor_api.telos](telos/modules/conveyor_api.telos) | Exported C11 ABI entry points (`conveyor_create`, `conveyor_write`, `conveyor_read`, `conveyor_read_peek`, `conveyor_get_buffer`, `conveyor_submit_buffer`, `conveyor_lseek`, `conveyor_flush`, `conveyor_destroy`) |
 
 ## Test Rigor
 
-- **10/10 CTest Suites Passing**: Covers basic I/O, `O_RDWR` snoop consistency, in-window/no-op `lseek` preservation, partial I/O & short reads, illegal operations, multi-instance isolation, multi-threaded concurrent read/write stress, adaptive scaling, and zero-copy `ReadView` streaming/pinning.
+- **10/10 CTest Suites Passing against the Pure-Telos Runtime**: Covers basic I/O, `O_RDWR` snoop consistency, in-window/no-op `lseek` preservation, partial I/O & short reads, illegal operations, multi-instance isolation, multi-threaded concurrent read/write stress, adaptive scaling, and zero-copy `ReadView` streaming/pinning.
+- **Z3 Formal Verification**: All 9 Telos modules pass `telos ws verify --dir telos` with zero typecheck, borrow, concurrency, or Z3 verification errors.
 - **C11 Header Verification**: `conveyor.h` is verified with `gcc -x c -std=c11 -fsyntax-only`.
 
 ## Installation & Usage
 
-### 1. Build & Test
+### 1. Verify & Build (Pure-Telos + CMake)
 ```bash
-mkdir build && cd build
+# Optionally verify the 9-module Telos workspace directly:
+telos ws verify --dir telos
+
+# Build and run all 10 CTest suites:
+mkdir -p build && cd build
 cmake .. -DCMAKE_BUILD_TYPE=Release
 cmake --build . -j$(nproc)
 ctest --output-on-failure
