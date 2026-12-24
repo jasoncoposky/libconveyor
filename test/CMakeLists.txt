@@ -161,3 +161,18 @@ target_include_directories(coverage_extension_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../include
 )
 add_test(NAME CoverageExtensionTest COMMAND coverage_extension_test)
+
+if(_conveyor_enable_telos)
+    add_executable(test_telos_conveyor_parity test_telos_conveyor_parity.cpp)
+    target_link_libraries(test_telos_conveyor_parity PRIVATE
+        conveyor
+        conveyor_telos
+        gtest
+        gmock
+        gtest_main
+    )
+    target_include_directories(test_telos_conveyor_parity PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    )
+    add_test(NAME TelosConveyorParityTest COMMAND test_telos_conveyor_parity)
+endif()

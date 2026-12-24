@@ -14,6 +14,10 @@
 #include <mutex>
 #include <thread>
 
+#ifdef LIBCONVEYOR_USE_TELOS
+#include "conveyor_telos.h"
+#endif
+
 #ifndef O_ACCMODE
 #define O_ACCMODE (O_RDONLY | O_WRONLY | O_RDWR)
 #endif
@@ -419,6 +423,41 @@ ssize_t conveyor_read(conveyor_t* conv, void* buf, size_t count) {
                                  ? seg->sealed_size.load(std::memory_order_acquire)
                                  : seg->committed_bytes.load(std::memory_order_acquire);
             if (seg_len == 0) continue;
+
+#ifdef LIBCONVEYOR_USE_TELOS
+            constexpr size_t kTelosMaxSlice = 1073741824ULL;
+            if (read_start_offset >= 0 && seg_start >= 0 &&
+                count <= kTelosMaxSlice && seg_len <= kTelosMaxSlice) {
+                SnoopOverlap ov = conveyor_snoop_overlap(
+                    static_cast<int64_t>(read_start_offset),
+                    static_cast<int64_t>(count),
+                    static_cast<int64_t>(seg_start),
+                    static_cast<int64_t>(seg_len));
+                if (ov.valid) {
+                    if (seg->is_sealed.load(std::memory_order_acquire)) {
+                        while (seg->committed_bytes.load(std::memory_order_acquire) < seg_len) {
+                            std::this_thread::yield();
+                        }
+                    }
+                    telos_mut_slice_u8 dst_sl{
+                        reinterpret_cast<uint8_t*>(ptr),
+                        static_cast<int64_t>(count)
+                    };
+                    telos_slice_u8 seg_sl{
+                        static_cast<const uint8_t*>(seg->data),
+                        static_cast<int64_t>(seg_len)
+                    };
+                    int64_t end_off = conveyor_snoop_copy(
+                        dst_sl,
+                        seg_sl,
+                        static_cast<int64_t>(read_start_offset),
+                        static_cast<int64_t>(seg_start),
+                        static_cast<int64_t>(seg_len));
+                    total_read = std::max(static_cast<ssize_t>(end_off), total_read);
+                }
+                continue;
+            }
+#endif
 
             off_t overlap_start = std::max(read_start_offset, seg_start);
             off_t overlap_end =

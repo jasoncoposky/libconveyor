@@ -7,6 +7,10 @@
 #include <algorithm> // For std::min
 #include <cstring> // For std::memcpy
 
+#ifdef LIBCONVEYOR_USE_TELOS
+#include "conveyor_telos.h"
+#endif
+
 namespace libconveyor {
 
 struct RingBuffer {
@@ -16,9 +20,33 @@ struct RingBuffer {
     size_t tail = 0;
     size_t size = 0;
 
+    static constexpr size_t kTelosMaxRingCap = 1073741824ULL;
+
+#ifdef LIBCONVEYOR_USE_TELOS
+    RingMeta to_telos_meta() const {
+        RingMeta m{};
+        m.capacity = static_cast<int64_t>(capacity);
+        m.head = static_cast<int64_t>(head);
+        m.tail = static_cast<int64_t>(tail);
+        m.size = static_cast<int64_t>(size);
+        return m;
+    }
+
+    void from_telos_meta(const RingMeta& m) {
+        capacity = static_cast<size_t>(m.capacity);
+        head = static_cast<size_t>(m.head);
+        tail = static_cast<size_t>(m.tail);
+        size = static_cast<size_t>(m.size);
+    }
+#endif
+
     static std::shared_ptr<char[]> allocate_pooled(size_t cap) {
         size_t actual_cap = cap > 0 ? cap : 1;
+#ifdef LIBCONVEYOR_USE_TELOS
+        size_t align_sz = static_cast<size_t>(conveyor_pool_slab_align(static_cast<uint64_t>(actual_cap)));
+#else
         size_t align_sz = (actual_cap >= 4096) ? 4096 : sizeof(void*);
+#endif
         return BufferPool::instance().acquire_shared(actual_cap, align_sz);
     }
 
@@ -42,6 +70,26 @@ struct RingBuffer {
 
     void reallocate(size_t new_capacity) {
         std::shared_ptr<char[]> new_buffer = allocate_pooled(new_capacity);
+
+#ifdef LIBCONVEYOR_USE_TELOS
+        if (capacity > 0 && capacity <= kTelosMaxRingCap &&
+            new_capacity > 0 && new_capacity <= kTelosMaxRingCap &&
+            new_capacity >= size && head < capacity && tail < capacity && size <= capacity) {
+            RingMeta m = to_telos_meta();
+            telos_slice_u8 old_sl{
+                reinterpret_cast<const uint8_t*>(buffer.get()),
+                static_cast<int64_t>(capacity)
+            };
+            telos_mut_slice_u8 new_sl{
+                reinterpret_cast<uint8_t*>(new_buffer.get()),
+                static_cast<int64_t>(new_capacity)
+            };
+            (void)conveyor_ring_unroll(&m, old_sl, new_sl);
+            buffer = std::move(new_buffer);
+            from_telos_meta(m);
+            return;
+        }
+#endif
 
         if (size > 0) {
             if (head > tail) {
@@ -69,15 +117,36 @@ struct RingBuffer {
     }
 
     size_t contiguous_writable_bytes() const {
+#ifdef LIBCONVEYOR_USE_TELOS
+        if (capacity > 0 && capacity <= kTelosMaxRingCap && head < capacity && size <= capacity) {
+            RingMeta m = to_telos_meta();
+            return static_cast<size_t>(conveyor_ring_contiguous_writable(&m));
+        }
+#endif
         return std::min(capacity - size, capacity - head);
     }
 
     size_t contiguous_readable_bytes() const {
+#ifdef LIBCONVEYOR_USE_TELOS
+        if (capacity > 0 && capacity <= kTelosMaxRingCap && tail < capacity && size <= capacity) {
+            RingMeta m = to_telos_meta();
+            return static_cast<size_t>(conveyor_ring_contiguous_readable(&m));
+        }
+#endif
         return std::min(size, capacity - tail);
     }
 
     void commit_write(size_t bytes_written) {
         if (bytes_written == 0) return;
+#ifdef LIBCONVEYOR_USE_TELOS
+        if (capacity > 0 && capacity <= kTelosMaxRingCap && head < capacity && size <= capacity &&
+            bytes_written <= capacity - size) {
+            RingMeta m = to_telos_meta();
+            conveyor_ring_commit_write(&m, static_cast<int64_t>(bytes_written));
+            from_telos_meta(m);
+            return;
+        }
+#endif
         head += bytes_written;
         if (head >= capacity) head -= capacity;
         size += bytes_written;
@@ -85,6 +154,24 @@ struct RingBuffer {
 
     size_t write(const char* data, size_t len) {
         if (len == 0) return 0;
+
+#ifdef LIBCONVEYOR_USE_TELOS
+        if (data != nullptr && capacity > 0 && capacity <= kTelosMaxRingCap &&
+            len <= kTelosMaxRingCap && head < capacity && size <= capacity) {
+            RingMeta m = to_telos_meta();
+            telos_mut_slice_u8 ring_sl{
+                reinterpret_cast<uint8_t*>(buffer.get()),
+                static_cast<int64_t>(capacity)
+            };
+            telos_slice_u8 src_sl{
+                reinterpret_cast<const uint8_t*>(data),
+                static_cast<int64_t>(len)
+            };
+            int64_t written = conveyor_ring_write(&m, ring_sl, src_sl);
+            from_telos_meta(m);
+            return static_cast<size_t>(written);
+        }
+#endif
 
         size_t bytes_to_write = std::min(len, capacity - size);
         if (bytes_to_write == 0) return 0;
@@ -104,6 +191,25 @@ struct RingBuffer {
 
     size_t read(char* data, size_t len) {
         if (len == 0) return 0;
+
+#ifdef LIBCONVEYOR_USE_TELOS
+        if (data != nullptr && capacity > 0 && capacity <= kTelosMaxRingCap &&
+            len <= kTelosMaxRingCap && tail < capacity && size <= capacity) {
+            RingMeta m = to_telos_meta();
+            telos_slice_u8 ring_sl{
+                reinterpret_cast<const uint8_t*>(buffer.get()),
+                static_cast<int64_t>(capacity)
+            };
+            telos_mut_slice_u8 dst_sl{
+                reinterpret_cast<uint8_t*>(data),
+                static_cast<int64_t>(len)
+            };
+            int64_t rd = conveyor_ring_read(&m, ring_sl, dst_sl);
+            from_telos_meta(m);
+            return static_cast<size_t>(rd);
+        }
+#endif
+
         size_t bytes_to_read = std::min(len, size);
         if (bytes_to_read == 0) return 0;
 

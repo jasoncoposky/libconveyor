@@ -1,0 +1,29 @@
+{
+  "build": {
+    "artifact_kind": "lib",
+    "cpu": "generic",
+    "lto": true,
+    "opt_level": "O3"
+  },
+  "default_format": "sexpr",
+  "modules": [
+    {
+      "name": "conveyor_ring",
+      "path": "modules/conveyor_ring.telos"
+    },
+    {
+      "name": "conveyor_kalman",
+      "path": "modules/conveyor_kalman.telos"
+    },
+    {
+      "name": "conveyor_segment",
+      "path": "modules/conveyor_segment.telos"
+    },
+    {
+      "name": "conveyor_pool",
+      "path": "modules/conveyor_pool.telos"
+    }
+  ],
+  "schema_version": 1,
+  "workspace_name": "conveyor_telos"
+}

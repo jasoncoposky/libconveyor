@@ -5,6 +5,10 @@
 #include <chrono>
 #include <cstddef>
 
+#ifdef LIBCONVEYOR_USE_TELOS
+#include "conveyor_telos.h"
+#endif
+
 namespace libconveyor {
 
 struct KalmanBdpController {
@@ -47,6 +51,15 @@ struct KalmanBdpController {
     static size_t snap_pow2_clamped(double target, size_t min_c, size_t max_c) {
         if (target <= static_cast<double>(min_c)) return min_c;
         if (target >= static_cast<double>(max_c)) return max_c;
+#ifdef LIBCONVEYOR_USE_TELOS
+        constexpr size_t kTelosMaxCap = 2305843009213693952ULL; // 2^61
+        if (min_c > 0 && min_c <= max_c && max_c <= kTelosMaxCap) {
+            return static_cast<size_t>(conveyor_kalman_snap_pow2(
+                static_cast<int64_t>(target),
+                static_cast<int64_t>(min_c),
+                static_cast<int64_t>(max_c)));
+        }
+#endif
         size_t b = 1;
         while (b < static_cast<size_t>(target) && b < max_c) {
             b <<= 1;
@@ -60,6 +73,58 @@ struct KalmanBdpController {
                    double measured_lat_sec,
                    std::chrono::steady_clock::time_point now) {
         if (!initialized || max_cap <= min_cap) return 0;
+
+#ifdef LIBCONVEYOR_USE_TELOS
+        constexpr size_t kTelosMaxBytes = 1099511627776ULL; // 1 TiB
+        constexpr size_t kTelosMaxCap = 2305843009213693952ULL; // 2^61
+        if (bytes_transferred <= kTelosMaxBytes && accum_bytes <= kTelosMaxBytes &&
+            min_cap > 0 && min_cap <= max_cap && max_cap <= kTelosMaxCap) {
+            double dt = std::chrono::duration<double>(now - last_time).count();
+            KalmanState st{};
+            st.rate = rate;
+            st.accel = accel;
+            st.p00 = p00;
+            st.p01 = p01;
+            st.p10 = p10;
+            st.p11 = p11;
+            st.lat_sec = lat_sec;
+            st.lat_p = lat_p;
+            st.q_rate = q_rate;
+            st.q_accel = q_accel;
+            st.q_lat = q_lat;
+            st.r_lat = r_lat;
+            st.min_cap = static_cast<int64_t>(min_cap);
+            st.max_cap = static_cast<int64_t>(max_cap);
+            st.current_bucket = static_cast<int64_t>(current_bucket);
+            st.candidate_bucket = static_cast<int64_t>(candidate_bucket);
+            st.candidate_hits = static_cast<int32_t>(candidate_hits);
+            st.accum_bytes = static_cast<int64_t>(accum_bytes);
+            st.initialized = initialized;
+
+            int64_t ret = conveyor_kalman_observe(
+                &st,
+                static_cast<int64_t>(bytes_transferred),
+                measured_lat_sec,
+                dt);
+
+            rate = st.rate;
+            accel = st.accel;
+            p00 = st.p00;
+            p01 = st.p01;
+            p10 = st.p10;
+            p11 = st.p11;
+            lat_sec = st.lat_sec;
+            lat_p = st.lat_p;
+            current_bucket = static_cast<size_t>(st.current_bucket);
+            candidate_bucket = static_cast<size_t>(st.candidate_bucket);
+            candidate_hits = static_cast<int>(st.candidate_hits);
+            accum_bytes = static_cast<size_t>(st.accum_bytes);
+            if (dt >= 0.001) {
+                last_time = now;
+            }
+            return static_cast<size_t>(ret);
+        }
+#endif
 
         if (measured_lat_sec > 0.0) {
             if (lat_sec == 0.0) {

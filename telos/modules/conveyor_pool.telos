@@ -1,0 +1,91 @@
+(module "conveyor_pool"
+  (ir_version 7)
+
+  ; Linear must-consume pinned read-view token: callers cannot drop or leak
+  ; without passing it through an explicit release/consume path.
+  (struct "LinearReadView" (vis public) (linear true)
+    (field size i64)
+    (field pin (linear_handle "ConveyorPinHandle")))
+
+  (fn "fn:pool_bucket_index" (name "conveyor_pool_bucket_index") (export_c true) (vis public)
+    (params (size u64))
+    (ret i32)
+    (effects pure)
+    (ensures (and (gte (var result) (i32 -1)) (lte (var result) (i32 11))))
+    (body
+      (if (lt (var size) (u64 65536))
+        (then (ret (i32 -1)))
+        (else))
+      (if (gt (var size) (u64 134217728))
+        (then (ret (i32 -1)))
+        (else))
+      (if (neq (& (var size) (sub (var size) (u64 1))) (u64 0))
+        (then (ret (i32 -1)))
+        (else))
+      (let idx i32 (i32 0))
+      (let cur u64 (u64 65536))
+      (while (and (lt (var idx) (i32 12)) (lt (var cur) (var size)))
+        (invariant (and (gte (var idx) (i32 0)) (lte (var idx) (i32 12))))
+        (decreases (sub (i32 12) (var idx)))
+        (body
+          (set cur (add (var cur) (var cur)))
+          (set idx (add (var idx) (i32 1)))))
+      (if (and (lt (var idx) (i32 12)) (eq (var cur) (var size)))
+        (then (ret (var idx)))
+        (else (ret (i32 -1))))))
+
+  (fn "fn:pool_slab_align" (name "conveyor_pool_slab_align") (export_c true) (vis public)
+    (params (size u64))
+    (ret u64)
+    (effects pure)
+    (ensures (or (eq (var result) (u64 4096)) (eq (var result) (u64 8))))
+    (body
+      (if (gte (var size) (u64 4096))
+        (then (ret (u64 4096)))
+        (else (ret (u64 8))))))
+
+  ; Zero-malloc stack_buf<u8, 16> frame header packer (zero Alloc effect, Z3-proved bounds)
+  (fn "fn:stack_header_pack" (name "conveyor_stack_header_pack") (export_c true) (vis public)
+    (params (magic u32) (payload_len u32) (file_off u64) (out (mut_slice u8)))
+    (ret i64)
+    (effects read_mem write_mem)
+    (requires (gte (slice_len (var out)) (i64 16)))
+    (ensures (eq (var result) (i64 16)))
+    (body
+      (let hdr (stack_buf u8 16) (stack_buf_zero u8 16))
+      (slice_store_u32_le hdr (i64 0) (var magic))
+      (slice_store_u32_le hdr (i64 4) (var payload_len))
+      (slice_store_u64_le hdr (i64 8) (var file_off))
+      (slice_copy (var out) (i64 0) (buf_as_slice hdr) (i64 0) (i64 16))
+      (ret (i64 16))))
+
+  ; Scoped bump-arena scratch coalescing (ZERO Alloc effect on hot path!)
+  (fn "fn:arena_coalesce_two" (name "conveyor_arena_coalesce_two") (export_c true) (vis public)
+    (params (a (mut_ref arena)) (s1 (slice u8)) (s2 (slice u8)) (out (mut_slice u8)))
+    (ret i64)
+    (effects read_mem write_mem)
+    (requires
+      (and (lte (slice_len (var s1)) (i64 1073741824))
+      (and (lte (slice_len (var s2)) (i64 1073741824))
+           (gte (slice_len (var out)) (add (slice_len (var s1)) (slice_len (var s2)))))))
+    (body
+      (let n1 i64 (slice_len (var s1)))
+      (let n2 i64 (slice_len (var s2)))
+      (let total i64 (add (var n1) (var n2)))
+      (match (arena_alloc a u8 (var total) (align 64))
+        (arm "Ok" tmp
+          (slice_copy (var tmp) (i64 0) (var s1) (i64 0) (var n1))
+          (slice_copy (var tmp) (var n1) (var s2) (i64 0) (var n2))
+          (slice_copy (var out) (i64 0) (var tmp) (i64 0) (var total))
+          (ret (var total)))
+        (arm "Err" e
+          (ret (cast i64 (var e)))))))
+
+  ; Linear read-view unpin helper: consumes LinearReadView and returns its linear pin handle
+  (fn "fn:linear_view_unpin" (name "conveyor_linear_view_unpin") (export_c true) (vis public)
+    (params (v (struct "LinearReadView")))
+    (ret (linear_handle "ConveyorPinHandle"))
+    (effects pure)
+    (body
+      (ret (field (var v) pin))))
+)

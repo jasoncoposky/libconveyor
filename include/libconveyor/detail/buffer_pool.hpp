@@ -12,6 +12,10 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef LIBCONVEYOR_USE_TELOS
+#include "conveyor_telos.h"
+#endif
+
 namespace libconveyor {
 
 // Unified lock-sharded aligned slab pool shared by write Segments and RingBuffers.
@@ -135,10 +139,14 @@ private:
     };
 
     static int pow2_bucket_index(size_t size) {
+#ifdef LIBCONVEYOR_USE_TELOS
+        return static_cast<int>(conveyor_pool_bucket_index(static_cast<uint64_t>(size)));
+#else
         if (size < kMinPooledSize || (size & (size - 1)) != 0) return -1;
         size_t shift = static_cast<size_t>(__builtin_ctzll(size));
         if (shift < kMinPooledShift || shift > kMaxPooledShift) return -1;
         return static_cast<int>(shift - kMinPooledShift);
+#endif
     }
 
     static void prefault(void* raw_ptr, size_t size) {
