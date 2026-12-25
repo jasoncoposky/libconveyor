@@ -36,9 +36,9 @@ The metrics below were measured on a Release build (`-O3`) running solo sequenti
 
 *Benchmarks: `conveyor_benchmark`, `conveyor_read_benchmark`, `conveyor_mixed_benchmark`, `conveyor_multi_benchmark`.*
 
-## Architecture & Pure-Telos Verified Runtime (`telos` Branch)
+## Architecture & Pure-Telos Verified Runtime
 
-On the `telos` branch, **`libconveyor` runs on a 100% pure-Telos verified runtime** (**zero C++ core runtime code**), compiled via [Project Telos](https://github.com/jasoncoposky/project_telos) (`telos ws build --lto -O3`) into a C-ABI static library (`libconveyor_telos.a`) with full C11 ([conveyor.h](include/libconveyor/conveyor.h)) and C++20 RAII ([conveyor_modern.hpp](include/libconveyor/conveyor_modern.hpp)) API compatibility.
+**`main` now runs 100% on a pure-Telos verified runtime** (**zero C++ core runtime code**; legacy C++ is archived on branch `cpp`), compiled via [Project Telos](https://github.com/jasoncoposky/project_telos) (`telos ws build --lto -O3`) into a C-ABI static library (`libconveyor_telos.a`) with full C11 ([conveyor.h](include/libconveyor/conveyor.h)) and C++20 RAII ([conveyor_modern.hpp](include/libconveyor/conveyor_modern.hpp)) API compatibility.
 
 The Telos workspace ([telos/telos.workspace.json](telos/telos.workspace.json)) consists of **9 Z3-verified Telos modules** with static bounds, overflow, lifetime, and concurrency verification:
 
@@ -56,7 +56,7 @@ The Telos workspace ([telos/telos.workspace.json](telos/telos.workspace.json)) c
 
 ## Test Rigor
 
-- **10/10 CTest Suites Passing against the Pure-Telos Runtime**: Covers basic I/O, `O_RDWR` snoop consistency, in-window/no-op `lseek` preservation, partial I/O & short reads, illegal operations, multi-instance isolation, multi-threaded concurrent read/write stress, adaptive scaling, and zero-copy `ReadView` streaming/pinning.
+- **11/11 CTest Suites Passing against the Pure-Telos Runtime**: Covers basic I/O, C++20 modern API, adaptive scaling, stress, multi-threaded concurrent read/write, `O_RDWR` snoop consistency, partial I/O & short reads, illegal operations, multi-instance isolation, coverage extensions, and Telos/C11 parity (`TelosConveyorParityTest`).
 - **Z3 Formal Verification**: All 9 Telos modules pass `telos ws verify --dir telos` with zero typecheck, borrow, concurrency, or Z3 verification errors.
 - **C11 Header Verification**: `conveyor.h` is verified with `gcc -x c -std=c11 -fsyntax-only`.
 
@@ -67,7 +67,7 @@ The Telos workspace ([telos/telos.workspace.json](telos/telos.workspace.json)) c
 # Optionally verify the 9-module Telos workspace directly:
 telos ws verify --dir telos
 
-# Build and run all 10 CTest suites:
+# Build and run all 11 CTest suites:
 mkdir -p build && cd build
 cmake .. -DCMAKE_BUILD_TYPE=Release
 cmake --build . -j$(nproc)
